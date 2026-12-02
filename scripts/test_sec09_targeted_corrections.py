@@ -61,20 +61,18 @@ print("=" * 75)
 
 def cleanup_test_artifacts():
     try:
+        target_email = "sec09corr_a@example.com"
         with engine.begin() as conn:
-            conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            try:
-                conn.execute(text("DELETE FROM activity_logs WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            except Exception:
-                pass
-            conn.execute(text("DELETE FROM invoice_items WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM invoices WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM customers WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM products WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM employees WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09corr%')"))
-            conn.execute(text("DELETE FROM users WHERE email LIKE '%sec09corr%'"))
-            conn.execute(text("DELETE FROM rate_limits WHERE rate_key LIKE '%sec09corr%'"))
+            conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM invoice_sequences WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM invoice_items WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM invoices WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM customers WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM products WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM employees WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": target_email})
+            conn.execute(text("DELETE FROM users WHERE email = :e"), {"e": target_email})
         purge_all_leases()
     except Exception as e:
         logger.warning("Cleanup error: %s", e)
@@ -477,21 +475,36 @@ passed_tests += 1
 # 11. ALEMBIC MIGRATION CONSISTENCY
 # ============================================================
 print("\n--- Test 11: Alembic migration consistency ---")
+from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
+
+alembic_cfg = AlembicConfig(os.path.join(ROOT_DIR, "alembic.ini"))
+script_dir = ScriptDirectory.from_config(alembic_cfg)
+expected_head = script_dir.get_current_head()
+chain_revs = [rev.revision for rev in script_dir.walk_revisions()]
+
 with engine.connect() as conn:
     version_row = conn.execute(text("SELECT version_num FROM alembic_version")).fetchone()
 assert version_row is not None, "alembic_version table not found!"
 current_revision = version_row[0]
-print(f"   Active Alembic Revision: {current_revision}")
-assert current_revision == "005_concurrency_leases", f"Expected revision 005_concurrency_leases, got {current_revision}"
+print(f"   Active Alembic Revision: {current_revision} (Expected head: {expected_head})")
+assert current_revision == expected_head, f"Expected Alembic head {expected_head}, got {current_revision}"
+assert "005_concurrency_leases" in chain_revs, "Migration chain missing 005_concurrency_leases"
+assert "007_invoice_id_protection" in chain_revs, "Migration chain missing 007_invoice_id_protection"
 
-# Check table existence in information_schema
+# Check required schema tables & columns in information_schema
 with engine.connect() as conn:
     col_count = conn.execute(text("""
         SELECT COUNT(*) FROM information_schema.columns 
         WHERE table_schema = DATABASE() AND table_name = 'concurrency_leases'
     """)).scalar()
+    seq_count = conn.execute(text("""
+        SELECT COUNT(*) FROM information_schema.tables
+        WHERE table_schema = DATABASE() AND table_name = 'invoice_sequences'
+    """)).scalar()
 assert col_count >= 8, f"Expected at least 8 columns in concurrency_leases, got {col_count}"
-print("PASS: Alembic revision 005_concurrency_leases is active head and manages concurrency_leases schema.")
+assert seq_count == 1, "Expected invoice_sequences table from revision 007 to exist"
+print(f"PASS: Alembic revision {current_revision} matches head with complete migration chain and required schema.")
 passed_tests += 1
 
 

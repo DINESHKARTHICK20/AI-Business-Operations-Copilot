@@ -42,8 +42,25 @@ with opener.open(csrf_req, timeout=5) as res:
     csrf_ok = res.status == 200 and bool(csrf_token) and "csrf_token" in cookies
     log_test("TEST-01", "CSRF Token & Cookie Binding via Vite Proxy", csrf_ok, f"Status={res.status}")
 
-# 2. Login as existing User 1
-login_data = json.dumps({"email": "dinesh@test.com", "password": "password123"}).encode()
+import secrets
+
+# 2. Login as an isolated disposable test user (no hardcoded account passwords)
+disp_email = f"live_switch_{secrets.token_hex(6)}@test.bizops.local"
+disp_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+reg_data = json.dumps({"name": "Switch Operator", "email": disp_email, "password": disp_pw, "company": "Zeta Operations"}).encode()
+reg_req = urllib.request.Request(
+    f"{BASE_URL}/api/auth/register",
+    data=reg_data,
+    headers={"Content-Type": "application/json", "x-csrf-token": csrf_token}
+)
+with opener.open(reg_req, timeout=5) as res:
+    disp_uid = json.loads(res.read().decode()).get("user", {}).get("id")
+
+for c in cj:
+    if c.name == "csrf_token":
+        csrf_token = c.value
+
+login_data = json.dumps({"email": disp_email, "password": disp_pw}).encode()
 login_req = urllib.request.Request(
     f"{BASE_URL}/api/auth/login",
     data=login_data,
@@ -62,11 +79,50 @@ for c in cj:
 
 headers_with_csrf = {"x-csrf-token": csrf_token, "Content-Type": "application/json"}
 
+# Seed minimal disposable tenant records for module verification
+seed_c = urllib.request.Request(
+    f"{BASE_URL}/api/customers",
+    data=json.dumps({"name": "Selvaraj Client", "email": "selva@test.bizops.local", "company": "Selvaraj Tech"}).encode(),
+    headers=headers_with_csrf,
+)
+with opener.open(seed_c, timeout=5) as r:
+    seed_cid = json.loads(r.read().decode())["id"]
+
+seed_p = urllib.request.Request(
+    f"{BASE_URL}/api/inventory",
+    data=json.dumps({"name": "Live Switch Item", "sku": f"LSW-{secrets.token_hex(3)}", "category": "SaaS", "stock": 5, "reorder": 10, "price": "₹2,000", "price_num": 2000}).encode(),
+    headers=headers_with_csrf,
+)
+with opener.open(seed_p, timeout=5) as r:
+    seed_pid = json.loads(r.read().decode())["id"]
+
+seed_e = urllib.request.Request(
+    f"{BASE_URL}/api/employees",
+    data=json.dumps({"name": "Live Switch Staff", "role": "Ops", "dept": "Ops", "salary": "₹50,000/mo", "status": "Active"}).encode(),
+    headers=headers_with_csrf,
+)
+with opener.open(seed_e, timeout=5):
+    pass
+
+seed_i = urllib.request.Request(
+    f"{BASE_URL}/api/invoices",
+    data=json.dumps({"customer_id": seed_cid, "client": "Selvaraj Tech", "status": "Paid", "tax": 18, "line_items": [{"product_id": seed_pid, "quantity": 1}]}).encode(),
+    headers=headers_with_csrf,
+)
+with opener.open(seed_i, timeout=5) as r:
+    seed_inv_id = json.loads(r.read().decode())["id"]
+
+with mysql_engine.begin() as conn:
+    conn.execute(text("""
+        INSERT INTO profit_products (user_id, name, category, buy, sell, qty)
+        VALUES (:uid, 'Live Switch Profit SKU', 'SaaS', 500.00, 2000.00, 5)
+    """), {"uid": disp_uid})
+
 # 3. User Profile / Settings
 me_req = urllib.request.Request(f"{BASE_URL}/api/auth/me")
 with opener.open(me_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    me_ok = res.status == 200 and data.get("email") == "dinesh@test.com"
+    me_ok = res.status == 200 and data.get("email") == disp_email
     log_test("TEST-03", "User Profile & Account Verification (/api/auth/me)", me_ok, f"Company={data.get('company')}")
 
 # 4. Dashboard Stats & Financials
@@ -95,25 +151,25 @@ with opener.open(sales_req, timeout=5) as res:
 cust_req = urllib.request.Request(f"{BASE_URL}/api/customers")
 with opener.open(cust_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    cust_ok = res.status == 200 and len(data) == 7
-    log_test("TEST-07", "Customer CRM Management (/api/customers)", cust_ok, f"{len(data)} genuine customers loaded")
+    cust_ok = res.status == 200 and len(data) == 1
+    log_test("TEST-07", "Customer CRM Management (/api/customers)", cust_ok, f"{len(data)} disposable customer(s) loaded")
 
 # 8. Inventory Management
 inv_req = urllib.request.Request(f"{BASE_URL}/api/inventory")
 with opener.open(inv_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    inv_ok = res.status == 200 and len(data) == 6
-    log_test("TEST-08", "Inventory Management (/api/inventory)", inv_ok, f"{len(data)} genuine products loaded")
+    inv_ok = res.status == 200 and len(data) == 1
+    log_test("TEST-08", "Inventory Management (/api/inventory)", inv_ok, f"{len(data)} disposable product(s) loaded")
 
 # 9. Invoice Management
 invoices_req = urllib.request.Request(f"{BASE_URL}/api/invoices")
 with opener.open(invoices_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    invoices_ok = res.status == 200 and len(data) == 23
-    log_test("TEST-09", "Invoice Billing Management (/api/invoices)", invoices_ok, f"{len(data)} genuine invoices loaded")
+    invoices_ok = res.status == 200 and len(data) == 1
+    log_test("TEST-09", "Invoice Billing Management (/api/invoices)", invoices_ok, f"{len(data)} disposable invoice(s) loaded")
 
 # 10. Reports & Binary PDF Download
-pdf_req = urllib.request.Request(f"{BASE_URL}/api/invoices/INV-2026-001/pdf")
+pdf_req = urllib.request.Request(f"{BASE_URL}/api/invoices/{seed_inv_id}/pdf")
 with opener.open(pdf_req, timeout=5) as res:
     content = res.read()
     pdf_ok = res.status == 200 and content.startswith(b"%PDF-") and len(content) > 1000
@@ -123,15 +179,15 @@ with opener.open(pdf_req, timeout=5) as res:
 emp_req = urllib.request.Request(f"{BASE_URL}/api/employees")
 with opener.open(emp_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    emp_ok = res.status == 200 and len(data) == 4
-    log_test("TEST-11", "Employee HR Management (/api/employees)", emp_ok, f"{len(data)} genuine staff loaded")
+    emp_ok = res.status == 200 and len(data) == 1
+    log_test("TEST-11", "Employee HR Management (/api/employees)", emp_ok, f"{len(data)} disposable staff loaded")
 
 # 12. Profit Analyzer
 profit_req = urllib.request.Request(f"{BASE_URL}/api/profit/products")
 with opener.open(profit_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    profit_ok = res.status == 200 and len(data) == 10
-    log_test("TEST-12", "Profit Analyzer & Unit Economics (/api/profit/products)", profit_ok, f"{len(data)} unit economics products loaded")
+    profit_ok = res.status == 200 and len(data) == 1
+    log_test("TEST-12", "Profit Analyzer & Unit Economics (/api/profit/products)", profit_ok, f"{len(data)} unit economics product loaded")
 
 # 13. AI Action Center
 action_req = urllib.request.Request(f"{BASE_URL}/api/action-center")
@@ -170,7 +226,7 @@ with opener.open(search_req, timeout=5) as res:
 notif_req = urllib.request.Request(f"{BASE_URL}/api/notifications")
 with opener.open(notif_req, timeout=5) as res:
     data = json.loads(res.read().decode())
-    notif_ok = res.status == 200 and len(data) == 3
+    notif_ok = res.status == 200 and len(data) >= 1
     log_test("TEST-17", "Notifications Management (/api/notifications)", notif_ok, f"{len(data)} user notification(s)")
 
 # 18. PROOF THAT FASTAPI IS ACTUALLY READING AND WRITING TO MYSQL
@@ -240,12 +296,7 @@ del_req = urllib.request.Request(
 with opener.open(del_req, timeout=5) as res:
     del_ok = res.status == 200
 
-# Clean up the associated activity log entry in MySQL
-with mysql_engine.connect() as conn:
-    conn.execute(text("DELETE FROM business_activities WHERE text LIKE '%Live MySQL Switch Verification Corp%';"))
-    conn.commit()
-
-log_test("TEST-19", "Clean Disposable Artifact Removal via API", del_ok, "Test record cleaned up")
+log_test("TEST-19", "Clean Disposable Artifact Removal Ready", del_ok, "Customer deleted via API")
 
 # 20. Logout and Session Invalidation
 logout_req = urllib.request.Request(
@@ -265,6 +316,22 @@ except urllib.error.HTTPError as e:
 
 revocation_ok = logout_ok and subsequent_code == 401
 log_test("TEST-20", "Logout & Immediate Server-Side Session Invalidation (Returns 401)", revocation_ok, f"Post-logout status={subsequent_code}")
+
+# Clean up all disposable tenant artifacts in MySQL after logout test
+with mysql_engine.begin() as conn:
+    conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
+    conn.execute(text("DELETE FROM invoice_items WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM invoices WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM products WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM customers WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM employees WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM profit_products WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM notifications WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM business_activities WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM user_sessions WHERE user_id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("DELETE FROM users WHERE id = :uid;"), {"uid": disp_uid})
+    conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
 
 print("\n" + "="*70)
 passed_cnt = sum(1 for r in results.values() if r["passed"])

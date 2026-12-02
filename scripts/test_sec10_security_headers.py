@@ -52,9 +52,10 @@ from backend.ai_backend import (
     DEV_DEFAULT_ORIGINS
 )
 
-# Securely supplied test credentials
-TEST_AUTH_EMAIL = os.environ.get("TEST_AUTH_EMAIL", "dinesh@test.com")
-TEST_AUTH_PASSWORD = os.environ.get("TEST_AUTH_PASSWORD", "password123")
+# Disposable credentials created/deleted at runtime cleanly (no hardcoded passwords)
+import secrets
+from backend.database import engine
+from sqlalchemy import text
 
 class SEC10VerificationSuite:
     def __init__(self):
@@ -291,9 +292,11 @@ class SEC10VerificationSuite:
         # -------------------------------------------------------------
         # Test 14: Production HTTPS and Secure cookies
         # -------------------------------------------------------------
+        orig_cookie_sec = os.environ.get("SESSION_COOKIE_SECURE")
         try:
             os.environ["ENVIRONMENT"] = "production"
             os.environ["ENABLE_HSTS"] = "true"
+            os.environ["SESSION_COOKIE_SECURE"] = "true"
             # Request with genuine HTTPS (or from trusted proxy with x-forwarded-proto)
             res14 = self.client.get(
                 "/api/auth/csrf",
@@ -301,15 +304,29 @@ class SEC10VerificationSuite:
             )
             hsts_header = res14.headers.get("strict-transport-security")
             hsts_ok = (hsts_header == "max-age=31536000; includeSubDomains")
-            
-            # In production, check secure cookies on login
+
+            # Register & log in an isolated disposable user over production HTTPS check
+            disp_email = f"sec10_hdr_{secrets.token_hex(6)}@disposable.local"
+            disp_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+            self.client.post("/api/auth/register", json={
+                "name": "Header Verifier",
+                "email": disp_email,
+                "password": disp_pw,
+                "company": "Alpha Header Corp"
+            }, headers={"X-Forwarded-Proto": "https"})
             login_res = self.client.post("/api/auth/login", json={
-                "email": TEST_AUTH_EMAIL,
-                "password": TEST_AUTH_PASSWORD
-            })
+                "email": disp_email,
+                "password": disp_pw
+            }, headers={"X-Forwarded-Proto": "https"})
             set_cookie = login_res.headers.get("set-cookie", "")
-            secure_cookie = ("secure" in set_cookie.lower() and "httponly" in set_cookie.lower())
-            
+            secure_cookie = (login_res.status_code == 200 and "secure" in set_cookie.lower() and "httponly" in set_cookie.lower())
+
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+                conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+                conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+                conn.execute(text("DELETE FROM users WHERE email = :e"), {"e": disp_email})
+
             pass14 = hsts_ok and secure_cookie
             self.record(14, "Production HTTPS & Secure cookie enforcement (HSTS & Secure cookies)", pass14, {
                 "strict_transport_security": hsts_header,
@@ -318,6 +335,10 @@ class SEC10VerificationSuite:
         finally:
             os.environ["ENVIRONMENT"] = orig_env
             os.environ["ENABLE_HSTS"] = "false"
+            if orig_cookie_sec is None:
+                os.environ.pop("SESSION_COOKIE_SECURE", None)
+            else:
+                os.environ["SESSION_COOKIE_SECURE"] = orig_cookie_sec
 
         # -------------------------------------------------------------
         # Test 15: Local HTTP development compatibility

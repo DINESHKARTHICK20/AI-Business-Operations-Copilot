@@ -14,9 +14,9 @@ from typing import Generator, Dict, Any, Optional
 from urllib.parse import urlparse, quote_plus, unquote
 from dotenv import load_dotenv
 
-# Ensure root .env is loaded
+# Ensure centralized environment & security config loads first (respecting BIZOPS_DISABLE_DOTENV)
+import backend.security_config  # noqa: F401
 ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
@@ -214,9 +214,10 @@ def get_safe_db_info(url_override: Optional[str] = None) -> Dict[str, Any]:
             "masked_target": f"{parsed.scheme}://{masked_netloc}{parsed.path}"
         }
     except Exception as e:
+        from backend.security_config import sanitize_sensitive_text
         return {
             "engine": "Unknown",
-            "error": str(e),
+            "error": sanitize_sensitive_text(str(e)),
             "is_mysql": False,
             "is_postgres": False
         }
@@ -279,9 +280,8 @@ def test_database_connection(url_override: Optional[str] = None) -> Dict[str, An
                 "error": None
             }
     except Exception as exc:
-        err_msg = str(exc)
-        # Strip passwords from exception message
-        sanitized_err = re.sub(r':[^:@]+@', ':***@', err_msg)
+        from backend.security_config import sanitize_sensitive_text
+        sanitized_err = sanitize_sensitive_text(str(exc))
         return {
             "status": "failed",
             "safe_info": safe_info,

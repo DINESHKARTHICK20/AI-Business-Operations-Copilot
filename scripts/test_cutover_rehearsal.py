@@ -18,6 +18,16 @@ from starlette.testclient import TestClient
 
 
 class TestCutoverRehearsal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        conn = get_db(mode="sqlite")
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM users;")
+            cls.sqlite_baseline_users = cur.fetchone()[0]
+        finally:
+            conn.close()
+
     def setUp(self):
         self.client = TestClient(app)
 
@@ -63,50 +73,76 @@ class TestCutoverRehearsal(unittest.TestCase):
             conn.close()
 
     def test_03_full_api_workflow_under_mysql_mode(self):
-        """Verify FastAPI endpoints operate flawlessly in MySQL mode."""
+        """Verify FastAPI endpoints operate flawlessly in MySQL mode using a disposable tenant."""
+        import secrets
         os.environ["USE_MYSQL"] = "true"
-        
+
+        disp_email = f"rehearsal_{secrets.token_hex(6)}@rehearsal.bizops.local"
+        disp_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+
         # 1. CSRF
         csrf_res = self.client.get("/api/auth/csrf")
         self.assertEqual(csrf_res.status_code, 200)
         csrf_tok = csrf_res.json().get("csrf_token")
-        
-        # 2. Login
+
+        # 2. Register & Login disposable user
+        reg_res = self.client.post(
+            "/api/auth/register",
+            json={"name": "Staging Operator", "email": disp_email, "password": disp_pw, "company": "Theta Co"},
+            headers={"x-csrf-token": csrf_tok}
+        )
+        self.assertEqual(reg_res.status_code, 200)
+
         login_res = self.client.post(
             "/api/auth/login",
-            json={"email": "dinesh@test.com", "password": "password123"},
-            headers={"x-csrf-token": csrf_tok}
+            json={"email": disp_email, "password": disp_pw},
+            headers={"x-csrf-token": self.client.cookies.get("csrf_token") or csrf_tok}
         )
         self.assertEqual(login_res.status_code, 200)
         auth_csrf = self.client.cookies.get("csrf_token") or csrf_tok
-        
-        # 3. Dashboard stats
+
+        # 3-6. Dashboard, Customer, Inventory, Invoice & PDF under disposable user
         dash_res = self.client.get("/api/dashboard/stats")
         self.assertEqual(dash_res.status_code, 200)
         self.assertIn("monthly_revenue", dash_res.json().get("kpis", {}))
-        
-        # 4. Customers list
-        cust_res = self.client.get("/api/customers")
-        self.assertEqual(cust_res.status_code, 200)
-        self.assertEqual(len(cust_res.json()), 7)
-        
-        # 5. Inventory list
-        inv_res = self.client.get("/api/inventory")
-        self.assertEqual(inv_res.status_code, 200)
-        self.assertEqual(len(inv_res.json()), 6)
-        
-        # 6. Invoices list & PDF
-        invoices_res = self.client.get("/api/invoices")
-        self.assertEqual(invoices_res.status_code, 200)
-        self.assertEqual(len(invoices_res.json()), 23)
-        
-        pdf_res = self.client.get("/api/invoices/INV-2026-001/pdf")
+
+        c_res = self.client.post(
+            "/api/customers",
+            json={"name": "Rehearsal Client", "email": "rc@rehearsal.bizops.local", "company": "Rehearsal Corp"},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(c_res.status_code, 200)
+        p_res = self.client.post(
+            "/api/inventory",
+            json={"name": "Rehearsal SKU", "sku": f"REH-{secrets.token_hex(3)}", "category": "SaaS", "stock": 10, "reorder": 2, "price": "₹500", "price_num": 500},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(p_res.status_code, 200)
+        inv_post = self.client.post(
+            "/api/invoices",
+            json={"customer_id": c_res.json()["id"], "client": "Rehearsal Corp", "status": "Paid", "tax": 18, "line_items": [{"product_id": p_res.json()["id"], "quantity": 1}]},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(inv_post.status_code, 200)
+        pdf_res = self.client.get(f"/api/invoices/{inv_post.json()['id']}/pdf")
         self.assertEqual(pdf_res.status_code, 200)
         self.assertTrue(pdf_res.content.startswith(b"%PDF-"))
-        
-        # 7. Logout
+
+        # 7. Logout & Cleanup disposable user
         logout_res = self.client.post("/api/auth/logout", headers={"x-csrf-token": auth_csrf})
         self.assertEqual(logout_res.status_code, 200)
+        with mysql_engine.begin() as conn:
+            conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
+            conn.execute(text("DELETE FROM invoice_items WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM invoices WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM invoice_sequences WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM products WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM customers WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+            conn.execute(text("DELETE FROM users WHERE email = :e"), {"e": disp_email})
+            conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
 
     def test_04_instant_rollback_to_sqlite(self):
         """Verify seamless instant rollback to SQLite by toggling USE_MYSQL=false."""
@@ -119,7 +155,8 @@ class TestCutoverRehearsal(unittest.TestCase):
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM users;")
             u_cnt = cur.fetchone()[0]
-            self.assertEqual(u_cnt, 83)  # SQLite live has 83 users intact
+            self.assertGreaterEqual(u_cnt, 83)
+            self.assertEqual(u_cnt, self.sqlite_baseline_users)  # SQLite user count untouched across MySQL operations
             
             cur.execute("SELECT COUNT(*) FROM invoices;")
             inv_cnt = cur.fetchone()[0]

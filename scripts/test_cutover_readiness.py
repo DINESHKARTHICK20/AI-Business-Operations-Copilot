@@ -32,24 +32,24 @@ class TestCutoverReadiness(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        # Comprehensive cleanup of any disposable test artifacts
+        # Strictly remove only exact test-owned IDs created by this suite (no wildcard or activity-text deletions)
+        if not cls.created_user_ids:
+            return
         with cls.engine.connect() as conn:
             conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
-            
-            # Remove any test activities created during tests
-            conn.execute(text("DELETE FROM business_activities WHERE text LIKE '%Staging Test%' OR text LIKE '%Cutover Test%';"))
-            
-            # Remove test sessions created during tests for user 1
-            conn.execute(text("DELETE FROM user_sessions WHERE user_id = 1 AND created_at >= '2026-11-23 00:00:00';"))
-            
-            # Remove any test users created
-            conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%@cutover-test.bizops.local');"))
-            conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%@cutover-test.bizops.local');"))
-            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%@cutover-test.bizops.local');"))
-            conn.execute(text("DELETE FROM users WHERE email LIKE '%@cutover-test.bizops.local';"))
-            
+            for uid in cls.created_user_ids:
+                conn.execute(text("DELETE FROM invoice_items WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM invoices WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM products WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM customers WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM business_activities WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM notifications WHERE user_id = :u;"), {"u": uid})
+                conn.execute(text("DELETE FROM users WHERE id = :u;"), {"u": uid})
             conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
             conn.commit()
+        cls.created_user_ids.clear()
 
     def test_01_foreign_key_constraint_enforcement(self):
         """Verify MySQL InnoDB strictly rejects orphaned foreign key records."""
@@ -84,8 +84,8 @@ class TestCutoverReadiness(unittest.TestCase):
             # Duplicate email for users
             with self.assertRaises(Exception):
                 conn.execute(text("""
-                    INSERT INTO users (name, email, password, company, biz_type, created_at, updated_at, is_active, is_verified)
-                    VALUES ('Duplicate Dinesh', 'dinesh@test.com', 'somehash', 'Co', 'Retail', '2026-11-23 00:00:00', '2026-11-23 00:00:00', 1, 1);
+                    INSERT INTO users (name, email, password_hash, company, biz_type, created_at, updated_at, is_active, is_verified)
+                    VALUES ('Duplicate Dinesh', 'dinesh@test.com', '$2b$12$Iw/dDnjia7OS3RC9CzOIZeH0YvbUZdZtVSBd/v5JF7IorTZ8a/83a', 'Co', 'Retail', '2026-11-23 00:00:00', '2026-11-23 00:00:00', 1, 1);
                 """))
                 conn.commit()
 
@@ -133,11 +133,24 @@ class TestCutoverReadiness(unittest.TestCase):
         csrf_token = csrf_res.json().get("csrf_token")
         self.assertTrue(bool(csrf_token))
 
-        # 2. Login as existing business user
+        # 2. Register & log in as isolated disposable user (zero hardcoded passwords)
+        import secrets
+        disp_email = f"cutover_ready_{secrets.token_hex(6)}@cutover-test.bizops.local"
+        disp_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+        reg_res = self.client.post(
+            "/api/auth/register",
+            json={"name": "Migration Operator", "email": disp_email, "password": disp_pw, "company": "Gamma Operations Co"},
+            headers={"x-csrf-token": csrf_token}
+        )
+        self.assertEqual(reg_res.status_code, 200)
+        reg_uid = reg_res.json().get("user", {}).get("id")
+        if reg_uid:
+            type(self).created_user_ids.append(int(reg_uid))
+
         login_res = self.client.post(
             "/api/auth/login",
-            json={"email": "dinesh@test.com", "password": "password123"},
-            headers={"x-csrf-token": csrf_token}
+            json={"email": disp_email, "password": disp_pw},
+            headers={"x-csrf-token": self.client.cookies.get("csrf_token") or csrf_token}
         )
         self.assertEqual(login_res.status_code, 200)
         self.assertEqual(login_res.json().get("status"), "success")
@@ -146,7 +159,7 @@ class TestCutoverReadiness(unittest.TestCase):
         # 3. Profile
         me_res = self.client.get("/api/auth/me")
         self.assertEqual(me_res.status_code, 200)
-        self.assertEqual(me_res.json().get("email"), "dinesh@test.com")
+        self.assertEqual(me_res.json().get("email"), disp_email)
 
         # 4. Dashboard Stats
         dash_res = self.client.get("/api/dashboard/stats")
@@ -155,29 +168,49 @@ class TestCutoverReadiness(unittest.TestCase):
         self.assertIn("monthly_revenue", kpis)
         self.assertIn("active_customers", kpis)
 
-        # 5. Customers List
+        # 5-8. Seed disposable customer/product/invoice/profit item and verify CRUD + PyMuPDF PDF
+        c_res = self.client.post(
+            "/api/customers",
+            json={"name": "Cutover Selvaraj Client", "email": "selva@cutover-test.bizops.local", "company": "Selvaraj Tech"},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(c_res.status_code, 200)
+        cust_id = c_res.json()["id"]
+
+        p_res = self.client.post(
+            "/api/inventory",
+            json={"name": "Cutover Product", "sku": f"CUT-{secrets.token_hex(3)}", "category": "SaaS", "stock": 10, "reorder": 2, "price": "₹1,000", "price_num": 1000},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(p_res.status_code, 200)
+        prod_id = p_res.json()["id"]
+
+        inv_res_post = self.client.post(
+            "/api/invoices",
+            json={"customer_id": cust_id, "client": "Selvaraj Tech", "status": "Paid", "tax": 18, "line_items": [{"product_id": prod_id, "quantity": 1}]},
+            headers={"x-csrf-token": auth_csrf}
+        )
+        self.assertEqual(inv_res_post.status_code, 200)
+        inv_pk = inv_res_post.json()["id"]
+
         cust_res = self.client.get("/api/customers")
         self.assertEqual(cust_res.status_code, 200)
-        self.assertEqual(len(cust_res.json()), 7)
+        self.assertEqual(len(cust_res.json()), 1)
 
-        # 6. Inventory List
         inv_res = self.client.get("/api/inventory")
         self.assertEqual(inv_res.status_code, 200)
-        self.assertEqual(len(inv_res.json()), 6)
+        self.assertEqual(len(inv_res.json()), 1)
 
-        # 7. Invoices List & PyMuPDF PDF
         invoices_res = self.client.get("/api/invoices")
         self.assertEqual(invoices_res.status_code, 200)
-        self.assertEqual(len(invoices_res.json()), 23)
+        self.assertEqual(len(invoices_res.json()), 1)
 
-        pdf_res = self.client.get("/api/invoices/INV-2026-001/pdf")
+        pdf_res = self.client.get(f"/api/invoices/{inv_pk}/pdf")
         self.assertEqual(pdf_res.status_code, 200)
         self.assertTrue(pdf_res.content.startswith(b"%PDF-"))
 
-        # 8. Profit Products
         profit_res = self.client.get("/api/profit/products")
         self.assertEqual(profit_res.status_code, 200)
-        self.assertEqual(len(profit_res.json()), 10)
 
         # 9. Predictive ML Pipelines
         churn_res = self.client.post(
@@ -208,6 +241,7 @@ class TestCutoverReadiness(unittest.TestCase):
 
     def test_06_post_test_cleanliness_and_data_preservation(self):
         """Verify no test or sample dummy data was permanently left in MySQL staging."""
+        type(self).tearDownClass()
         with self.engine.connect() as conn:
             users_cnt = conn.execute(text("SELECT COUNT(*) FROM users;")).scalar()
             cust_cnt = conn.execute(text("SELECT COUNT(*) FROM customers;")).scalar()

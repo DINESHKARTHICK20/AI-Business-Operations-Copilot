@@ -149,3 +149,10 @@ $RECYCLE.BIN/
 !backend/models/*.joblib
 !backend/models/**/*.pkl
 !backend/models/**/*.joblib
+
+# Playwright
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/

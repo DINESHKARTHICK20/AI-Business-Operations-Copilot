@@ -155,9 +155,9 @@ class SEC13VerificationSuite:
         with get_db() as conn:
             c = conn.cursor()
             c.execute("""
-                INSERT INTO users (name, email, password_hash, password, company, biz_type, is_active, is_verified)
-                VALUES (?, ?, ?, ?, ?, 'E-commerce', 1, 1)
-            """, (f"Sec13 {tag}", email, pw_hash, pw_hash, f"Sec13 {tag} Corp"))
+                INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified)
+                VALUES (?, ?, ?, ?, 'E-commerce', 1, 1)
+            """, (f"Sec13 {tag}", email, pw_hash, f"Sec13 {tag} Corp"))
             uid = c.lastrowid
             self.disposable_user_ids.append(uid)
 
@@ -223,8 +223,9 @@ class SEC13VerificationSuite:
                     conn.execute(text("DELETE FROM concurrency_leases WHERE user_id = :uid"), {"uid": uid})
                     conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
 
+            from backend.ai_backend import login_limiter
             for email in self.disposable_emails:
-                conn.execute(text("DELETE FROM rate_limits WHERE rate_key LIKE :pat"), {"pat": f"%{email}%"})
+                login_limiter.reset_account(email)
             conn.commit()
 
     def run_all(self):
@@ -733,7 +734,7 @@ class SEC13VerificationSuite:
             "--disable-background-networking",
             "--disable-sync",
             "--disable-translate",
-            "http://localhost:5173/"
+            "http://127.0.0.1:5173/"
         ]
         chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         await asyncio.sleep(2.0)
@@ -747,11 +748,14 @@ class SEC13VerificationSuite:
                     with urllib.request.urlopen(req, timeout=1) as resp:
                         data = json.loads(resp.read().decode())
                         for target in data:
-                            if "5173" in target.get("url", ""):
+                            if target.get("type") == "page" and "5173" in target.get("url", ""):
                                 ws_url = target.get("webSocketDebuggerUrl")
                                 break
-                        if not ws_url and data:
-                            ws_url = data[0].get("webSocketDebuggerUrl")
+                        if not ws_url:
+                            for target in data:
+                                if target.get("type") == "page":
+                                    ws_url = target.get("webSocketDebuggerUrl")
+                                    break
                         if ws_url:
                             break
                 except Exception:
@@ -781,7 +785,7 @@ class SEC13VerificationSuite:
                     })
                     return r.get("result", {}).get("value")
 
-                await send_cmd("Page.navigate", {"url": "http://localhost:5173/"})
+                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
                 await asyncio.sleep(2.5)
 
                 # Register + login disposable user via browser session, seed customer & product, reload UI

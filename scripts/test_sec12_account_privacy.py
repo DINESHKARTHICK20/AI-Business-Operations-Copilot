@@ -99,11 +99,7 @@ class SEC12AccountPrivacySuite:
                     login_limiter.reset_account(email)
                 conn.commit()
 
-            # Clean test rate limits
-            with engine.connect() as conn:
-                for email in self.disposable_emails:
-                    conn.execute(text("DELETE FROM rate_limits WHERE rate_key LIKE :pat"), {"pat": f"%{email}%"})
-                conn.commit()
+            # Exact rate-limit counters already reset above per disposable email
         except Exception as e:
             print(f"Cleanup warning: {e}")
 
@@ -223,9 +219,9 @@ class SEC12AccountPrivacySuite:
         with get_db() as conn:
             c = conn.cursor()
             c.execute("""
-                INSERT INTO users (name, email, password_hash, password, company, biz_type, is_active, is_verified)
-                VALUES ('Disposable User', ?, ?, ?, 'Disp Co', 'E-commerce', 1, 1)
-            """, (disp_user_email, disp_hash, disp_hash))
+                INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified)
+                VALUES ('Disposable User', ?, ?, 'Disp Co', 'E-commerce', 1, 1)
+            """, (disp_user_email, disp_hash))
             self.disposable_user_ids.append(c.lastrowid)
             conn.commit()
 
@@ -464,9 +460,9 @@ class SEC12AccountPrivacySuite:
         with get_db() as conn:
             c = conn.cursor()
             c.execute("""
-                INSERT INTO users (name, email, password_hash, password, company, biz_type, is_active, is_verified)
-                VALUES ('Cooldown User', ?, ?, ?, 'Cooldown Co', 'E-commerce', 1, 1)
-            """, (cooldown_email, pw_hash, pw_hash))
+                INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified)
+                VALUES ('Cooldown User', ?, ?, 'Cooldown Co', 'E-commerce', 1, 1)
+            """, (cooldown_email, pw_hash))
             uid = c.lastrowid
             self.disposable_user_ids.append(uid)
             conn.commit()
@@ -640,7 +636,7 @@ class SEC12AccountPrivacySuite:
             "--disable-background-networking",
             "--disable-sync",
             "--disable-translate",
-            "http://localhost:5173/"
+            "http://127.0.0.1:5173/"
         ]
         chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         await asyncio.sleep(2.0)
@@ -654,11 +650,14 @@ class SEC12AccountPrivacySuite:
                     with urllib.request.urlopen(req, timeout=1) as resp:
                         data = json.loads(resp.read().decode())
                         for target in data:
-                            if "5173" in target.get("url", ""):
+                            if target.get("type") == "page" and "5173" in target.get("url", ""):
                                 ws_url = target.get("webSocketDebuggerUrl")
                                 break
-                        if not ws_url and data:
-                            ws_url = data[0].get("webSocketDebuggerUrl")
+                        if not ws_url:
+                            for target in data:
+                                if target.get("type") == "page":
+                                    ws_url = target.get("webSocketDebuggerUrl")
+                                    break
                         if ws_url:
                             break
                 except Exception:
@@ -685,7 +684,7 @@ class SEC12AccountPrivacySuite:
                     })
                     return r.get("result", {}).get("value")
 
-                await send_cmd("Page.navigate", {"url": "http://localhost:5173/"})
+                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
                 await asyncio.sleep(2.5)
 
                 # Test frontend login error handling
