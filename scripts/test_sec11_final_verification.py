@@ -544,7 +544,7 @@ class SEC11FinalVerificationSuite:
             "--disable-background-networking",
             "--disable-sync",
             "--disable-translate",
-            "http://localhost:5173/"
+            "http://127.0.0.1:5173/"
         ]
         chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         await asyncio.sleep(2.0)
@@ -558,11 +558,14 @@ class SEC11FinalVerificationSuite:
                     with urllib.request.urlopen(req, timeout=1) as resp:
                         data = json.loads(resp.read().decode())
                         for target in data:
-                            if "5173" in target.get("url", ""):
+                            if target.get("type") == "page" and "5173" in target.get("url", ""):
                                 ws_url = target.get("webSocketDebuggerUrl")
                                 break
-                        if not ws_url and data:
-                            ws_url = data[0].get("webSocketDebuggerUrl")
+                        if not ws_url:
+                            for target in data:
+                                if target.get("type") == "page":
+                                    ws_url = target.get("webSocketDebuggerUrl")
+                                    break
                         if ws_url:
                             break
                 except Exception:
@@ -589,7 +592,7 @@ class SEC11FinalVerificationSuite:
                     })
                     return r.get("result", {}).get("value")
 
-                await send_cmd("Page.navigate", {"url": "http://localhost:5173/"})
+                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
                 await asyncio.sleep(2.5)
 
                 # Test 1: Storage event logout sync across tabs

@@ -59,13 +59,97 @@ print("SEC-08: PERSISTENT AND DISTRIBUTED RATE LIMITING TEST SUITE (HARDENED)")
 print("=" * 75)
 
 
+def _sec08_hashed_keys():
+    test_raw_keys = [
+        "sec08_restart_test@example.com",
+        "192.0.2.100:sec08_restart_test@example.com",
+        "192.0.2.100",
+        "127.0.0.1:sec08_user1@example.com",
+        "sec08_user1@example.com",
+        "testclient:sec08_user1@example.com",
+        "127.0.0.1:sec08_fail_user@example.com",
+        "sec08_fail_user@example.com",
+        "testclient:sec08_fail_user@example.com",
+        "127.0.0.1:sec08_multi_worker@example.com",
+        "sec08_multi_worker@example.com",
+        "testclient:sec08_concurrent@example.com",
+        "sec08_concurrent@example.com",
+        "sec08_expired_test_key",
+        "192.0.2.55:sec08_target_a@example.com",
+        "192.0.2.55:sec08_target_b@example.com",
+        "192.0.2.55",
+        "sec08_target_a@example.com",
+        "sec08_target_b@example.com",
+        "198.51.100.99:sec08_shared_account@example.com",
+        "192.0.2.10:sec08_shared_account@example.com",
+        "sec08_shared_account@example.com",
+        "198.51.100.99",
+        "192.0.2.10",
+        "198.51.100.5",
+        "198.51.100.6",
+        "198.51.100.77",
+        "192.0.2.77",
+        "192.0.2.77:sec08_failclosed@example.com",
+        "sec08_failclosed@example.com",
+        "203.0.113.5:sec08_429_user@example.com",
+        "sec08_429_user@example.com",
+        "203.0.113.5",
+        "203.0.113.88:sec08_unblock_user@example.com",
+        "sec08_unblock_user@example.com",
+        "203.0.113.88",
+        "198.51.100.50",
+        "198.51.100.50:db_fail_user@example.com",
+        "db_fail_user@example.com",
+        "198.51.100.51",
+        "198.51.100.51:new_db_fail@example.com",
+        "new_db_fail@example.com",
+        "sec08_botnet_victim@example.com",
+        "198.51.100.99:sec08_botnet_victim@example.com",
+        "198.51.100.99:sec08_unrelated_target@example.com",
+        "sec08_unrelated_target@example.com",
+        "clean_legit_user@example.com",
+        "testclient:clean_legit_user@example.com",
+        "a" * 5000 + "@malicious-payload-test.com",
+        f"testclient:{'a' * 5000}@malicious-payload-test.com",
+        "testclient",
+        "127.0.0.1",
+    ]
+    for i in range(1, 20):
+        test_raw_keys.append(f"198.51.100.{i}")
+        test_raw_keys.append(f"198.51.100.{i}:sec08_botnet_victim@example.com")
+    hashed_keys = []
+    for rk in test_raw_keys:
+        hashed_keys.append(f"login:{hash_identifier(rk)}")
+        hashed_keys.append(f"login:{hash_identifier(f'ip:{rk}')}")
+        hashed_keys.append(f"login:{hash_identifier(f'acc_ip:{rk}')}")
+        hashed_keys.append(f"login:{hash_identifier(f'acc_global:{rk}')}")
+        hashed_keys.append(f"signup:{hash_identifier(rk)}")
+        hashed_keys.append(f"signup:{hash_identifier(f'ip:{rk}')}")
+    return list(set(hashed_keys))
+
+
 def cleanup_test_artifacts():
-    """Remove all test keys and records from rate_limits and users."""
+    """Remove SEC-08 test users and expired/test rate-limit entries without clearing unrelated active counters."""
     try:
+        hashed_keys = _sec08_hashed_keys()
         with engine.begin() as conn:
-            conn.execute(text("DELETE FROM rate_limits"))
-            conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec08%' OR email LIKE '%botnet%')"))
-            conn.execute(text("DELETE FROM users WHERE email LIKE '%sec08%' OR email LIKE '%botnet%'"))
+            conn.execute(text("DELETE FROM rate_limits WHERE expires_at <= :now"), {"now": datetime.now(timezone.utc).replace(tzinfo=None)})
+            conn.execute(text("DELETE FROM rate_limits WHERE rate_key LIKE 'cleanup_test:%'"))
+            for hk in hashed_keys:
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": hk})
+            sec08_emails = (
+                "sec08_user1@example.com", "sec08_fail_user@example.com", "sec08_restart_test@example.com",
+                "sec08_multi_worker@example.com", "sec08_concurrent@example.com", "sec08_target_a@example.com",
+                "sec08_target_b@example.com", "sec08_shared_account@example.com", "sec08_spoof_victim@example.com",
+                "sec08_unblock_user@example.com", "sec08_failclosed@example.com", "outage_user@example.com",
+                "sec08_botnet_victim@example.com", "sec08_unrelated_target@example.com", "clean_legit_user@example.com",
+            )
+            placeholders = ", ".join(f":e{i}" for i in range(len(sec08_emails)))
+            email_params = {f"e{i}": em for i, em in enumerate(sec08_emails)}
+            conn.execute(text(f"DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email IN ({placeholders}))"), email_params)
+            conn.execute(text(f"DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email IN ({placeholders}))"), email_params)
+            conn.execute(text(f"DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email IN ({placeholders}))"), email_params)
+            conn.execute(text(f"DELETE FROM users WHERE email IN ({placeholders})"), email_params)
     except Exception as e:
         logger.warning("Cleanup error: %s", e)
 
@@ -591,7 +675,11 @@ res_bot_blocked = bot_client_16.post(
     json={"email": botnet_victim, "password": "AnotherGuess"}
 )
 assert res_bot_blocked.status_code == 429, f"Expected 429 for distributed attack, got {res_bot_blocked.status_code}: {res_bot_blocked.text}"
-assert "multiple locations" in res_bot_blocked.json()["detail"].lower()
+bot_detail = res_bot_blocked.json()["detail"]
+assert "too many failed login attempts" in bot_detail.lower(), f"Expected generic SEC-12 lockout message, got: {bot_detail}"
+assert "multiple locations" not in bot_detail.lower(), f"Lockout message must not expose distributed attack heuristic (SEC-12): {bot_detail}"
+bot_retry = res_bot_blocked.headers.get("Retry-After")
+assert bot_retry and bot_retry.isdigit() and int(bot_retry) > 0, f"Invalid Retry-After header: {bot_retry}"
 
 # Verify user availability: a different account from that same IP (198.51.100.99) is NOT blocked!
 diff_email = "sec08_unrelated_target@example.com"
@@ -652,8 +740,12 @@ passed_tests += 1
 print("\n--- Test 16: No permanent test-data contamination occurs ---")
 cleanup_test_artifacts()
 
+sec08_keys = _sec08_hashed_keys()
 with engine.connect() as conn:
-    remaining_rl = conn.execute(text("SELECT COUNT(*) FROM rate_limits")).scalar()
+    remaining_rl = sum(
+        1 for row in conn.execute(text("SELECT rate_key FROM rate_limits")).fetchall()
+        if row[0] in sec08_keys or str(row[0]).startswith("cleanup_test:")
+    )
     remaining_users = conn.execute(text("SELECT COUNT(*) FROM users WHERE email LIKE '%sec08%' OR email LIKE '%botnet%'")).scalar()
 
 assert remaining_rl == 0, f"Found {remaining_rl} contaminated rate_limit records"
@@ -696,11 +788,8 @@ assert "ip_rate_limit" in status_data
 assert "account_rate_limit" in status_data
 assert "account_distributed_rate_limit" in status_data
 
-# Clean up legit test user
-with engine.begin() as conn:
-    conn.execute(text("DELETE FROM user_sessions WHERE user_id = :uid"), {"uid": user_info["id"]})
-    conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user_info["id"]})
-    conn.execute(text("DELETE FROM rate_limits"))
+# Clean up legit test user and SEC-08 test rate-limit keys (without clearing unrelated active counters)
+cleanup_test_artifacts()
 
 print("PASS: Core authentication, session issuance, and rate limit diagnostics fully functional.")
 passed_tests += 1

@@ -8,7 +8,7 @@ Drives Chromium (Microsoft Edge) via Chrome DevTools Protocol (CDP) WebSocket:
 2. Listens for all Console, Network, and Security events to detect CSP violations or CORS errors.
 3. Navigates to http://localhost:5173/.
 4. Verifies initial render & zero CSP violation errors.
-5. Logs in with dinesh@test.com / password123.
+5. Registers and logs in using an isolated disposable account (no hardcoded passwords).
 6. Verifies Dashboard metrics & charts render without CSP blocks.
 7. Exercises all navigation views:
    - Customers
@@ -43,8 +43,10 @@ EDGE_PATHS = [
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 ]
 
-TEST_AUTH_EMAIL = os.environ.get("TEST_AUTH_EMAIL", "dinesh@test.com")
-TEST_AUTH_PASSWORD = os.environ.get("TEST_AUTH_PASSWORD", "password123")
+import secrets
+sys.path.insert(0, str(PROJECT_ROOT))
+from backend.database import engine
+from sqlalchemy import text
 
 def find_browser():
     for p in EDGE_PATHS:
@@ -91,11 +93,14 @@ async def run_browser_verification():
                 data = json.loads(resp.read().decode())
                 if data and len(data) > 0:
                     for target in data:
-                        if "5173" in target.get("url", ""):
+                        if target.get("type") == "page" and "5173" in target.get("url", ""):
                             ws_url = target.get("webSocketDebuggerUrl")
                             break
                     if not ws_url:
-                        ws_url = data[0].get("webSocketDebuggerUrl")
+                        for target in data:
+                            if target.get("type") == "page":
+                                ws_url = target.get("webSocketDebuggerUrl")
+                                break
                     if ws_url:
                         break
         except Exception:
@@ -181,32 +186,37 @@ async def run_browser_verification():
         print(f"[browser] Page title: '{title}'")
         assert "AI Business Operations Copilot" in str(title), f"Unexpected title: {title}"
 
-        # 4. Check login screen fields
+        # 4. Register disposable user with runtime secret & log in cleanly via UI/fetch
+        disp_email = f"sec10_br_{secrets.token_hex(6)}@disposable.local"
+        disp_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
         has_login_form = await eval_js("Boolean(document.querySelector('input[type=\"email\"], input[placeholder*=\"email\" i]'))")
         print(f"[browser] Login form present: {has_login_form}")
 
-        # Fill credentials
-        print("[browser] Submitting login credentials (dinesh@test.com)...")
-        await eval_js("""
-            (() => {
+        print("[browser] Registering & logging into isolated disposable account...")
+        reg_uid = await eval_js(f"""
+            (async () => {{
+                const regRes = await fetch('/api/auth/register', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ name: 'Browser Operator', email: '{disp_email}', password: '{disp_pw}', company: 'Omega Corp' }})
+                }});
+                const regData = await regRes.json();
                 const emailInput = document.querySelector('input[type="email"], input[placeholder*="email" i]');
                 const passInput = document.querySelector('input[type="password"]');
-                if (emailInput && passInput) {
-                    const setVal = (el, val) => {
+                if (emailInput && passInput) {{
+                    const setVal = (el, val) => {{
                         const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
                         setter.call(el, val);
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                    };
-                    setVal(emailInput, '{TEST_AUTH_EMAIL}');
-                    setVal(passInput, '{TEST_AUTH_PASSWORD}');
-                    
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }};
+                    setVal(emailInput, '{disp_email}');
+                    setVal(passInput, '{disp_pw}');
                     const btn = document.querySelector('button[type="submit"]') || Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Sign In') || b.textContent.includes('Log In'));
                     if (btn) btn.click();
-                    return true;
-                }
-                return false;
-            })()
+                }}
+                return regData?.user?.id || null;
+            }})()
         """)
         await asyncio.sleep(3.0)
 
@@ -321,6 +331,13 @@ async def run_browser_verification():
 
         assert len(csp_violations) == 0, f"Found {len(csp_violations)} CSP violations in browser!"
         print("[browser] SUCCESS: Zero CSP violations detected! All styles, fonts, scripts, and API connections operated cleanly.")
+
+        if reg_uid:
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u"), {"u": int(reg_uid)})
+                conn.execute(text("DELETE FROM business_activities WHERE user_id = :u"), {"u": int(reg_uid)})
+                conn.execute(text("DELETE FROM notifications WHERE user_id = :u"), {"u": int(reg_uid)})
+                conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": int(reg_uid)})
 
     # Cleanup browser process
     try:

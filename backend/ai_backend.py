@@ -18,11 +18,8 @@ import re
 import bcrypt
 import joblib
 import pandas as pd
-from dotenv import load_dotenv
-
-# Load environment variables from .env
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
-load_dotenv(Path(__file__).resolve().parent / ".env")
+# Load centralized security config & .env cleanly first
+import backend.security_config  # noqa: F401
 
 import math
 import threading
@@ -48,11 +45,20 @@ logger = logging.getLogger("bizops.auth")
 
 
 # ============================================================
-# SECURITY & ENVIRONMENT CONFIGURATION
+# SECURITY & ENVIRONMENT CONFIGURATION (SEC-14 HARDENED)
 # ============================================================
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "bizops_prod_secret_key_change_in_production_2026")
-ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "bizops_prod_admin_secret_key_2026")
+from backend.security_config import (
+    validate_all_required_secrets,
+    validate_production_configuration,
+    get_previous_secret_keys,
+    get_configured_admin_api_key,
+    sanitize_sensitive_text,
+)
+
+validate_production_configuration()
+SECRET_KEY, RATE_LIMIT_SALT = validate_all_required_secrets()
+ADMIN_API_KEY = get_configured_admin_api_key()
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
 IS_PRODUCTION = ENVIRONMENT == "production"
 
@@ -164,7 +170,7 @@ def init_db():
             cursor.execute("SELECT 1;")
             conn.close()
         except Exception as e:
-            logger.warning("MySQL connection check during init_db: %s", e)
+            logger.warning("MySQL connection check during init_db: %s", sanitize_sensitive_text(str(e)))
         return
 
     conn = get_db()
@@ -388,12 +394,12 @@ def init_db():
         name TEXT NOT NULL,
         email TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
-        password TEXT DEFAULT '',
         company TEXT DEFAULT '',
         biz_type TEXT DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT '',
-        is_active INTEGER DEFAULT 1
+        is_active INTEGER DEFAULT 1,
+        is_verified INTEGER DEFAULT 1
     )
     """)
 
@@ -402,8 +408,6 @@ def init_db():
     user_cols = [row[1] for row in cursor.fetchall()]
     if "password_hash" not in user_cols and len(user_cols) > 0:
         cursor.execute("ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT ''")
-    if "password" not in user_cols and len(user_cols) > 0:
-        cursor.execute("ALTER TABLE users ADD COLUMN password TEXT DEFAULT ''")
     if "company" not in user_cols and len(user_cols) > 0:
         cursor.execute("ALTER TABLE users ADD COLUMN company TEXT DEFAULT ''")
     if "biz_type" not in user_cols and len(user_cols) > 0:
@@ -420,12 +424,6 @@ def init_db():
     # Drop obsolete pending_registrations table (OTP verification removed)
     try:
         cursor.execute("DROP TABLE IF EXISTS pending_registrations")
-    except Exception:
-        pass
-
-    # Sync password_hash from legacy password column if password_hash is empty
-    try:
-        cursor.execute("UPDATE users SET password_hash = password WHERE (password_hash IS NULL OR password_hash = '') AND password != ''")
     except Exception:
         pass
 
@@ -899,8 +897,8 @@ async def add_security_headers(request: Request, call_next):
             "Unhandled server exception on %s %s: %s",
             request.method,
             request.url.path,
-            exc,
-            exc_info=True
+            sanitize_sensitive_text(str(exc)),
+            exc_info=False
         )
         response = JSONResponse(
             status_code=500,
@@ -919,8 +917,8 @@ async def global_unhandled_exception_handler(request: Request, exc: Exception):
         "Unhandled server exception on %s %s: %s",
         request.method,
         request.url.path,
-        exc,
-        exc_info=True
+        sanitize_sensitive_text(str(exc)),
+        exc_info=False
     )
     resp = JSONResponse(
         status_code=500,
@@ -1379,15 +1377,48 @@ from backend.rate_limiter import (
 
 
 
-def generate_session_csrf_token(session_token: str) -> str:
+def generate_session_csrf_token(session_token: str, signing_key: Optional[str] = None) -> str:
     """Derive a cryptographically secure, unguessable CSRF token bound to the authenticated session."""
     if not session_token:
         return ""
+    key = signing_key or SECRET_KEY
     return hmac.new(
-        SECRET_KEY.encode("utf-8"),
+        key.encode("utf-8"),
         f"bizops_csrf_session:{session_token}".encode("utf-8"),
         hashlib.sha256
     ).hexdigest()
+
+
+def verify_session_csrf_token(session_token: str, supplied_csrf: str, stored_csrf: Optional[str] = None) -> bool:
+    """
+    Verify a CSRF token in constant time against current SECRET_KEY and any configured
+    valid SECRET_KEY_PREVIOUS rotation keys.
+    If stored_csrf is present, ensures both cryptographic verification and session-record alignment.
+    """
+    if not session_token or not supplied_csrf:
+        return False
+    clean_tok = session_token.strip()
+    clean_supplied = supplied_csrf.strip()
+
+    # Check current primary SECRET_KEY HMAC
+    expected_current = generate_session_csrf_token(clean_tok, SECRET_KEY)
+    if hmac.compare_digest(clean_supplied, expected_current):
+        if stored_csrf and not hmac.compare_digest(stored_csrf, expected_current):
+            # Stored CSRF may come from a previous rotation key; check if valid prior key
+            prev_keys = get_previous_secret_keys()
+            if not any(hmac.compare_digest(stored_csrf, generate_session_csrf_token(clean_tok, pk)) for pk in prev_keys):
+                return False
+        return True
+
+    # Check configured rotation fallback keys (SECRET_KEY_PREVIOUS)
+    for prev_key in get_previous_secret_keys():
+        expected_prev = generate_session_csrf_token(clean_tok, prev_key)
+        if hmac.compare_digest(clean_supplied, expected_prev):
+            if stored_csrf and not hmac.compare_digest(stored_csrf, expected_prev):
+                return False
+            return True
+
+    return False
 
 
 def generate_preauth_csrf_token() -> str:
@@ -1510,43 +1541,105 @@ def validate_strong_password(
                 )
 
 
+# Strict hash format constraints and explicit versioning (SEC-15)
+MAX_STORED_HASH_LENGTH = 255
+BCRYPT_MIN_WORK_FACTOR = 12
+BCRYPT_HASH_RE = re.compile(r"^\$2[aby]\$(0[4-9]|[12]\d|3[01])\$[./A-Za-z0-9]{53}$")
+BCRYPT_SHA256_V1_PREFIX = "$bizops-sha256-v1$"
+LEGACY_PBKDF2_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,64}:[0-9a-fA-F]{64}$")
+
+
 def hash_password(plain_password: str) -> str:
-    """Securely hash a plain text password using bcrypt.
-    Safely handles passwords/passphrases of any length without crashing on bcrypt's 72-byte limit.
+    """Securely hash a plain text password using bcrypt (cost 12).
+    For passwords exceeding bcrypt's 72-byte UTF-8 input limit, uses an explicit
+    domain-separated versioned SHA-256 pre-hash ($bizops-sha256-v1$<bcrypt>)
+    without silent truncation.
     """
-    salt = bcrypt.gensalt(rounds=12)
+    if not isinstance(plain_password, str) or not plain_password:
+        raise ValueError("Password must be a non-empty string.")
+    salt = bcrypt.gensalt(rounds=BCRYPT_MIN_WORK_FACTOR)
     pw_bytes = plain_password.encode("utf-8")
+    if len(pw_bytes) <= 72:
+        return bcrypt.hashpw(pw_bytes, salt).decode("utf-8")
+    digest_hex = hashlib.sha256(b"bizops-pw-v1:" + pw_bytes).hexdigest().encode("ascii")
+    inner_bcrypt = bcrypt.hashpw(digest_hex, salt).decode("utf-8")
+    return f"{BCRYPT_SHA256_V1_PREFIX}{inner_bcrypt}"
+
+
+def is_bcrypt_timing_equivalent_hash(hashed_password: str) -> bool:
+    """Return True if stored_hash invokes a real bcrypt verification work factor."""
+    if not isinstance(hashed_password, str) or not hashed_password or len(hashed_password) > MAX_STORED_HASH_LENGTH:
+        return False
+    if hashed_password.startswith(BCRYPT_SHA256_V1_PREFIX):
+        return bool(BCRYPT_HASH_RE.match(hashed_password[len(BCRYPT_SHA256_V1_PREFIX):]))
+    return bool(BCRYPT_HASH_RE.match(hashed_password))
+
+
+def is_current_password_hash(hashed_password: str, plain_password: str = "") -> bool:
+    """Return True if stored_hash already matches current SEC-15 hashing policy."""
+    if not isinstance(hashed_password, str) or not hashed_password or len(hashed_password) > MAX_STORED_HASH_LENGTH:
+        return False
+    pw_bytes = plain_password.encode("utf-8") if plain_password else b""
     if len(pw_bytes) > 72:
-        # Pre-hash long passphrases with SHA-256 (32 bytes) to safely fit bcrypt's 72-byte limit
-        pw_bytes = hashlib.sha256(pw_bytes).digest()
-    return bcrypt.hashpw(pw_bytes, salt).decode("utf-8")
+        if not hashed_password.startswith(BCRYPT_SHA256_V1_PREFIX):
+            return False
+        inner = hashed_password[len(BCRYPT_SHA256_V1_PREFIX):]
+        m = BCRYPT_HASH_RE.match(inner)
+        return bool(m and int(m.group(1)) >= BCRYPT_MIN_WORK_FACTOR)
+    m = BCRYPT_HASH_RE.match(hashed_password)
+    return bool(m and int(m.group(1)) >= BCRYPT_MIN_WORK_FACTOR)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a plain text password against a stored hashed password (bcrypt / legacy support).
-    Supports standard passwords, pre-hashed long passphrases, and 72-byte truncated passphrases.
+    """Verify a plain text password against an approved stored hash cleanly and safely.
+    - Never performs plaintext string equality fallback.
+    - Never performs silent 72-byte truncation fallback.
+    - Supports:
+      1) $bizops-sha256-v1$<bcrypt> (explicit versioned long-passphrase format)
+      2) Standard bcrypt ($2b$, $2a$, $2y$) and legacy raw-SHA256 pre-hashed bcrypt (>72 UTF-8 bytes)
+      3) Strict legacy PBKDF2-HMAC-SHA256 (<16..64 hex salt>:<64 hex sha256>, 100k iterations)
     """
-    if not plain_password or not hashed_password:
+    if (
+        not isinstance(plain_password, str)
+        or not isinstance(hashed_password, str)
+        or not plain_password
+        or not hashed_password
+        or len(hashed_password) > MAX_STORED_HASH_LENGTH
+        or "\x00" in hashed_password
+    ):
         return False
     try:
-        if hashed_password.startswith(("$2b$", "$2a$", "$2y$")):
-            pw_bytes = plain_password.encode("utf-8")
+        pw_bytes = plain_password.encode("utf-8")
+
+        # 1. Explicit versioned bcrypt-sha256 format (v1)
+        if hashed_password.startswith(BCRYPT_SHA256_V1_PREFIX):
+            inner_hash = hashed_password[len(BCRYPT_SHA256_V1_PREFIX):]
+            if not BCRYPT_HASH_RE.match(inner_hash):
+                return False
+            digest_hex = hashlib.sha256(b"bizops-pw-v1:" + pw_bytes).hexdigest().encode("ascii")
+            return bcrypt.checkpw(digest_hex, inner_hash.encode("utf-8"))
+
+        # 2. Standard bcrypt ($2b$, $2a$, $2y$)
+        if BCRYPT_HASH_RE.match(hashed_password):
             hashed_bytes = hashed_password.encode("utf-8")
-            # Standard check for passwords <= 72 bytes (executes bcrypt exactly once)
             if len(pw_bytes) <= 72:
                 return bcrypt.checkpw(pw_bytes, hashed_bytes)
-            # SHA-256 pre-hashed check for long passphrases (> 72 bytes)
+            # Legacy >72-byte UTF-8 passphrases pre-hashed via raw SHA-256 digest
             prehashed = hashlib.sha256(pw_bytes).digest()
-            if bcrypt.checkpw(prehashed, hashed_bytes):
-                return True
-            # Truncated 72-byte fallback if previously hashed via truncation
-            return bcrypt.checkpw(pw_bytes[:72], hashed_bytes)
+            return bcrypt.checkpw(prehashed, hashed_bytes)
 
-        if ":" in hashed_password:
+        # 3. Strict legacy PBKDF2-HMAC-SHA256 format (verified present in historical user records)
+        if LEGACY_PBKDF2_HASH_RE.match(hashed_password):
             salt, h = hashed_password.split(":", 1)
-            calc = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 100000).hex()
-            return hmac.compare_digest(calc, h)
-        return plain_password == hashed_password
+            calc = hashlib.pbkdf2_hmac(
+                "sha256",
+                pw_bytes,
+                salt.encode("utf-8"),
+                100000,
+            ).hex()
+            return hmac.compare_digest(calc.lower(), h.lower())
+
+        return False
     except Exception:
         return False
 
@@ -1707,7 +1800,7 @@ def get_authenticated_user(request: Request) -> dict:
     try:
         conn = get_db()
     except Exception as e:
-        logger.critical("Database failure connecting for session authentication: %s", e)
+        logger.critical("Database failure connecting for session authentication: %s", sanitize_sensitive_text(str(e)))
         raise HTTPException(
             status_code=503,
             detail="Authentication service is temporarily unavailable due to database maintenance. Please try again shortly.",
@@ -1781,8 +1874,9 @@ def get_authenticated_user(request: Request) -> dict:
                 pass
             raise HTTPException(status_code=401, detail="Unauthorized - session expired due to inactivity")
 
-        # 5. Secure CSRF token bound to this specific session
-        expected_csrf = row_dict.get("csrf_token") or generate_session_csrf_token(token.strip())
+        # 5. Secure CSRF token bound to this specific session (supports safe rotation via SECRET_KEY_PREVIOUS)
+        stored_csrf = row_dict.get("csrf_token") or ""
+        expected_csrf = stored_csrf or generate_session_csrf_token(token.strip())
 
         # Enforce CSRF protection on state-changing requests authenticated through cookies
         if auth_via_cookie and request.method in ("POST", "PUT", "DELETE", "PATCH"):
@@ -1797,7 +1891,7 @@ def get_authenticated_user(request: Request) -> dict:
                     detail="CSRF token missing. A valid X-CSRF-Token request header is required for cookie-authenticated state-changing requests."
                 )
 
-            if not hmac.compare_digest(csrf_header.strip(), expected_csrf):
+            if not verify_session_csrf_token(token.strip(), csrf_header.strip(), stored_csrf or None):
                 logger.warning(
                     "CSRF validation failed: mismatched X-CSRF-Token header on %s %s (user_id=%s)",
                     request.method, request.url.path, row_dict["id"]
@@ -1881,7 +1975,7 @@ def get_authenticated_user(request: Request) -> dict:
     except HTTPException:
         raise
     except Exception as e:
-        logger.critical("Database failure during session authentication: %s", e)
+        logger.critical("Database failure during session authentication: %s", sanitize_sensitive_text(str(e)))
         raise HTTPException(
             status_code=503,
             detail="Authentication service is temporarily unavailable due to database maintenance. Please try again shortly.",
@@ -1907,7 +2001,28 @@ def get_csrf_token(request: Request, response: Response):
     """Issue a fresh CSRF token stored in a readable cookie and JSON response."""
     session_token = request.cookies.get("session_token")
     if session_token:
-        token = generate_session_csrf_token(session_token.strip())
+        clean_tok = session_token.strip()
+        token = generate_session_csrf_token(clean_tok)
+        # Preserve an active session's rotation-bound CSRF token when rotating keys smoothly
+        prev_keys = get_previous_secret_keys()
+        if prev_keys:
+            try:
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT csrf_token FROM user_sessions WHERE token = ? AND revoked_at IS NULL",
+                    (clean_tok,)
+                )
+                row = cur.fetchone()
+                conn.close()
+                stored_c = (dict(row).get("csrf_token") or "") if row else ""
+                if stored_c and any(
+                    hmac.compare_digest(stored_c, generate_session_csrf_token(clean_tok, pk))
+                    for pk in prev_keys
+                ):
+                    token = stored_c
+            except Exception:
+                pass
     else:
         token = generate_preauth_csrf_token()
 
@@ -2036,9 +2151,9 @@ def register_user(req: UserRegisterRequest, request: Request, response: Response
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         cursor.execute("""
-        INSERT INTO users (name, email, password_hash, password, company, biz_type, created_at, updated_at, is_active, is_verified)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
-        """, (clean_name, clean_email, hashed_pw, hashed_pw, clean_company, clean_biz, now_str, now_str))
+        INSERT INTO users (name, email, password_hash, company, biz_type, created_at, updated_at, is_active, is_verified)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)
+        """, (clean_name, clean_email, hashed_pw, clean_company, clean_biz, now_str, now_str))
         user_id = cursor.lastrowid
 
         # Log initial welcome activity and notification for the new account's independent workspace
@@ -2063,7 +2178,7 @@ def register_user(req: UserRegisterRequest, request: Request, response: Response
             conn.rollback()
         except Exception:
             pass
-        logger.error("Unexpected error during registration for %s: %s", clean_email, e, exc_info=True)
+        logger.error("Unexpected error during registration for %s: %s", clean_email, sanitize_sensitive_text(str(e)))
         raise HTTPException(status_code=500, detail="An error occurred while creating your account. Please try again.")
     finally:
         try:
@@ -2189,7 +2304,7 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
         cursor = conn.cursor()
         try:
             cursor.execute("""
-            SELECT id, name, email, password_hash, password, company, biz_type, is_active
+            SELECT id, name, email, password_hash, company, biz_type, is_active
             FROM users
             WHERE LOWER(email) = LOWER(?)
             """, (clean_email,))
@@ -2200,7 +2315,7 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
                 raise HTTPException(status_code=401, detail="Invalid email or password.")
 
             user_dict = dict(user_row)
-            stored_hash = user_dict.get("password_hash") or user_dict.get("password") or ""
+            stored_hash = user_dict.get("password_hash") or ""
 
             if not stored_hash:
                 logger.warning(
@@ -2211,6 +2326,8 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
                 raise HTTPException(status_code=401, detail="Invalid email or password.")
 
             if not verify_password(raw_password, stored_hash):
+                if not is_bcrypt_timing_equivalent_hash(stored_hash):
+                    dummy_verify_password(raw_password)
                 raise HTTPException(status_code=401, detail="Invalid email or password.")
 
             if user_dict.get("is_active") == 0:
@@ -2221,13 +2338,13 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
             login_limiter.reset(client_ip)
             login_limiter.reset_account(clean_email)
 
-            # Upgrade to bcrypt if stored hash is legacy format
-            if not stored_hash.startswith(("$2b$", "$2a$", "$2y$")):
+            # Upgrade legacy or non-current password hash cleanly into password_hash only
+            if not is_current_password_hash(stored_hash, raw_password):
                 new_hash = hash_password(raw_password)
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 cursor.execute(
-                    "UPDATE users SET password_hash = ?, password = ?, updated_at = ? WHERE id = ?",
-                    (new_hash, new_hash, now_str, user_dict["id"])
+                    "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (new_hash, now_str, user_dict["id"])
                 )
 
             token = create_user_session(cursor, user_dict["id"])
@@ -2295,7 +2412,7 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
                 )
                 time.sleep(0.05 * (2 ** attempt))
                 continue
-            logger.error("Database operational error during login for %s: %s", clean_email, oe, exc_info=True)
+            logger.error("Database operational error during login for %s: %s", clean_email, sanitize_sensitive_text(str(oe)))
             raise HTTPException(
                 status_code=503,
                 detail="Database is momentarily busy. Please try again in a few seconds."
@@ -2305,7 +2422,7 @@ def login_user(req: UserLoginRequest, request: Request, response: Response):
                 conn.rollback()
             except Exception:
                 pass
-            logger.error("Unexpected error during login for %s: %s", clean_email, e, exc_info=True)
+            logger.error("Unexpected error during login for %s: %s", clean_email, sanitize_sensitive_text(str(e)))
             raise HTTPException(
                 status_code=500,
                 detail="An unexpected error occurred while processing your sign-in. Please try again."
@@ -2367,8 +2484,7 @@ def logout_user(request: Request, response: Response):
                     status_code=403,
                     detail="CSRF token missing. A valid X-CSRF-Token request header is required for logout."
                 )
-            expected_csrf = generate_session_csrf_token(token.strip())
-            if not hmac.compare_digest(csrf_header.strip(), expected_csrf):
+            if not verify_session_csrf_token(token.strip(), csrf_header.strip()):
                 raise HTTPException(
                     status_code=403,
                     detail="Invalid or mismatched CSRF token. Logout rejected."
@@ -2554,11 +2670,12 @@ def cleanup_sessions_endpoint(
     limit: int = Query(default=1000, ge=1, le=10000)
 ):
     """Administrative / background maintenance endpoint to prune expired sessions.
-    Requires administrative authorization via X-Admin-Key header matching server config.
-    Ordinary business accounts cannot execute global session maintenance (HTTP 403 Forbidden).
-    Unauthenticated requests lacking administrative authorization return HTTP 401 Unauthorized.
-    Rate-limited to protect server resources.
-    Preserves active sessions across all tenants.
+    Security controls (SEC-14 hardened):
+    - Fail-closed disabled whenever no valid >=32-char ADMIN_API_KEY is configured.
+    - Ordinary business accounts cannot execute global session maintenance (HTTP 403 Forbidden).
+    - Constant-time hmac.compare_digest verification against configured ADMIN_API_KEY.
+    - If a browser session_token cookie is present, enforces valid session and CSRF header.
+    - Preserves administrative rate limiting and active user sessions across all tenants.
     """
     admin_key = request.headers.get("X-Admin-Key", "").strip()
 
@@ -2566,22 +2683,39 @@ def cleanup_sessions_endpoint(
     auth_header = request.headers.get("Authorization")
     has_user_auth = bool(cookie_token or (auth_header and auth_header.startswith("Bearer ")))
 
-    if not admin_key:
+    if has_user_auth and not admin_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Administrative privilege required. Ordinary business accounts cannot execute global session maintenance."
+        )
+
+    configured_admin_key = get_configured_admin_api_key()
+    if not configured_admin_key:
         if has_user_auth:
             raise HTTPException(
                 status_code=403,
-                detail="Forbidden: Administrative privilege required. Ordinary business accounts cannot execute global session maintenance."
+                detail="Forbidden: Administrative maintenance is disabled."
             )
+        raise HTTPException(
+            status_code=503,
+            detail="Administrative maintenance endpoint is disabled: no valid administrative key configured."
+        )
+
+    if not admin_key:
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Administrative authentication required via X-Admin-Key."
         )
 
-    if not hmac.compare_digest(admin_key, ADMIN_API_KEY):
+    if not hmac.compare_digest(admin_key.encode("utf-8"), configured_admin_key.encode("utf-8")):
         raise HTTPException(
             status_code=403,
             detail="Forbidden: Invalid administrative key."
         )
+
+    # Preserve session authentication & CSRF protection if request carries session cookie
+    if cookie_token:
+        get_authenticated_user(request)
 
     # Rate limiting for administrative cleanup
     session_cleanup_limiter.check_and_record("admin_maintenance")

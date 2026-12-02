@@ -59,9 +59,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 os.environ["USE_MYSQL"] = "true"
 
-# Securely supplied or dynamically generated test credentials (NEVER hardcoded in reports)
-TEST_AUTH_EMAIL = os.environ.get("TEST_AUTH_EMAIL", "dinesh@test.com")
-TEST_AUTH_PASSWORD = os.environ.get("TEST_AUTH_PASSWORD", "password123")
+# Dynamic disposable credentials created/purged at runtime (zero hardcoded passwords)
+import secrets
 
 from starlette.testclient import TestClient
 from backend.ai_backend import (
@@ -147,11 +146,20 @@ class SEC10FinalVerificationSuite:
             return
         with engine.connect() as conn:
             with conn.begin():
+                conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
                 for uid in self.created_test_user_ids:
+                    conn.execute(text("DELETE FROM invoice_items WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM invoices WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM products WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM customers WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM employees WHERE user_id = :u;"), {"u": uid})
+                    conn.execute(text("DELETE FROM profit_products WHERE user_id = :u;"), {"u": uid})
                     conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u;"), {"u": uid})
                     conn.execute(text("DELETE FROM business_activities WHERE user_id = :u;"), {"u": uid})
                     conn.execute(text("DELETE FROM notifications WHERE user_id = :u;"), {"u": uid})
                     conn.execute(text("DELETE FROM users WHERE id = :u;"), {"u": uid})
+                conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
         self.created_test_user_ids.clear()
 
     # =========================================================================
@@ -217,11 +225,11 @@ class SEC10FinalVerificationSuite:
         temp_dir = tempfile.mkdtemp(prefix="bizops_prod_browser_")
         debug_port = 9225
 
-        # 1. Start isolated production FastAPI backend on port 8001 serving dist/
+        # 1. Start isolated production FastAPI backend on port 8011 serving dist/
         prod_env = os.environ.copy()
         prod_env["ENVIRONMENT"] = "production"
         prod_env["SESSION_COOKIE_SECURE"] = "false" # for HTTP local production port
-        prod_env["CORS_ALLOWED_ORIGINS"] = "http://127.0.0.1:8001"
+        prod_env["CORS_ALLOWED_ORIGINS"] = "http://127.0.0.1:8011"
         prod_env["USE_MYSQL"] = "true"
 
         prod_server_cmd = [
@@ -229,16 +237,16 @@ class SEC10FinalVerificationSuite:
             "-m", "uvicorn",
             "backend.ai_backend:app",
             "--host", "127.0.0.1",
-            "--port", "8001"
+            "--port", "8011"
         ]
         prod_proc = subprocess.Popen(prod_server_cmd, env=prod_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"[browser] Started production server on http://127.0.0.1:8001 (PID {prod_proc.pid})...")
+        print(f"[browser] Started production server on http://127.0.0.1:8011 (PID {prod_proc.pid})...")
 
         # Wait for production server to respond
         for _ in range(30):
             await asyncio.sleep(0.4)
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8001/health", timeout=1) as r:
+                with urllib.request.urlopen("http://127.0.0.1:8011/health", timeout=1) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -258,7 +266,7 @@ class SEC10FinalVerificationSuite:
             "--disable-background-networking",
             "--disable-sync",
             "--disable-translate",
-            "http://127.0.0.1:8001/"
+            "http://127.0.0.1:8011/"
         ]
         chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"[browser] Launched Chromium on debug port {debug_port} (PID {chrome_proc.pid})...")
@@ -272,7 +280,7 @@ class SEC10FinalVerificationSuite:
                     data = json.loads(resp.read().decode())
                     if data:
                         for target in data:
-                            if "8001" in target.get("url", ""):
+                            if target.get("type") == "page" and "8011" in target.get("url", ""):
                                 ws_url = target.get("webSocketDebuggerUrl")
                                 break
                         if not ws_url:
@@ -400,9 +408,10 @@ class SEC10FinalVerificationSuite:
                 workflows_passed = 0
                 total_workflows = 14
 
-                # Workflow 1: Registration
+                # Workflow 1: Registration (dynamic strong ephemeral password)
                 print("[browser] Workflow 1: Testing Registration...")
-                reg_email = f"prod_verify_{int(time.time())}@bizops.local"
+                reg_email = f"prod_verify_{secrets.token_hex(6)}@bizops.local"
+                reg_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
                 reg_success = await eval_js(f"""
                     (async () => {{
                         try {{
@@ -410,11 +419,11 @@ class SEC10FinalVerificationSuite:
                                 method: 'POST',
                                 headers: {{ 'Content-Type': 'application/json' }},
                                 body: JSON.stringify({{
-                                    name: 'Production Verifier',
+                                    name: 'Browser Operator',
                                     email: '{reg_email}',
-                                    company: 'Prod Corp',
+                                    company: 'Omega Retail',
                                     biz_type: 'Retail',
-                                    password: 'Password1234!'
+                                    password: '{reg_pw}'
                                 }})
                             }});
                             const data = await res.json();
@@ -435,8 +444,8 @@ class SEC10FinalVerificationSuite:
                 if reg_success:
                     workflows_passed += 1
 
-                # Workflow 2: Login
-                print("[browser] Workflow 2: Testing Login...")
+                # Workflow 2: Login into the disposable account and seed disposable workflow records
+                print("[browser] Workflow 2: Testing Login & Seeding Disposable Tenant Fixtures...")
                 login_success = await eval_js(f"""
                     (async () => {{
                         try {{
@@ -444,22 +453,57 @@ class SEC10FinalVerificationSuite:
                                 method: 'POST',
                                 headers: {{ 'Content-Type': 'application/json' }},
                                 body: JSON.stringify({{
-                                    email: '{TEST_AUTH_EMAIL}',
-                                    password: '{TEST_AUTH_PASSWORD}'
+                                    email: '{reg_email}',
+                                    password: '{reg_pw}'
                                 }})
                             }});
-                            return res.ok;
+                            if (!res.ok) return false;
+                            const d = await res.json();
+                            const csrf = d.csrf_token;
+                            const c = await fetch('/api/customers', {{
+                                method: 'POST',
+                                headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                                body: JSON.stringify({{ name: 'TechCorp Verify Client', email: 'tc@prod.local', company: 'TechCorp Verify Pvt Ltd', status: 'Active' }})
+                            }});
+                            const cj = await c.json();
+                            const p = await fetch('/api/inventory', {{
+                                method: 'POST',
+                                headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                                body: JSON.stringify({{ name: 'Verify SKU', sku: 'VRF-SKU-1', category: 'SaaS', stock: 50, reorder: 5, price: '₹5,000', price_num: 5000 }})
+                            }});
+                            const pj = await p.json();
+                            await fetch('/api/employees', {{
+                                method: 'POST',
+                                headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                                body: JSON.stringify({{ name: 'Verify Staff', role: 'Ops', dept: 'Ops', salary: '₹50,000/mo', status: 'Active' }})
+                            }});
+                            const inv = await fetch('/api/invoices', {{
+                                method: 'POST',
+                                headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                                body: JSON.stringify({{ customer_id: cj.id, client: 'TechCorp Verify Pvt Ltd', status: 'Paid', tax: 18, line_items: [{{ product_id: pj.id, quantity: 1 }}] }})
+                            }});
+                            const invj = await inv.json();
+                            window.__prod_inv_id = invj.id;
+                            return Boolean(inv.ok && invj.id);
                         }} catch (e) {{
                             return false;
                         }}
                     }})()
                 """)
+                if reg_uid:
+                    with engine.begin() as conn:
+                        conn.execute(text("""
+                            INSERT INTO profit_products (user_id, name, category, buy, sell, qty)
+                            VALUES (:uid, 'Prod Verify Item', 'SaaS', 1200.00, 5000.00, 5)
+                        """), {"uid": int(reg_uid)})
+                self._disp_https_email = reg_email
+                self._disp_https_pw = reg_pw
                 print(f"[browser] Workflow 2 Login: {login_success}")
                 if login_success:
                     workflows_passed += 1
 
                 # Reload page after login to hydrate dashboard
-                await send("Page.navigate", {"url": "http://127.0.0.1:8001/"})
+                await send("Page.navigate", {"url": "http://127.0.0.1:8011/"})
                 await asyncio.sleep(2.5)
 
                 # Workflow 3: Dashboard KPIs & Real-time financial aggregation
@@ -643,7 +687,15 @@ class SEC10FinalVerificationSuite:
                 print("[browser] Workflow 13: Testing Binary PDF Document Download...")
                 pdf_ok = await eval_js("""
                     (async () => {
-                        const res = await fetch('/api/invoices/INV-2026-001/pdf');
+                        let invId = window.__prod_inv_id || '';
+                        if (!invId) {
+                            const listRes = await fetch('/api/invoices?page=1&limit=10');
+                            if (!listRes.ok) return false;
+                            const listData = await listRes.json();
+                            invId = (Array.isArray(listData) && listData.length > 0) ? listData[0].id : '';
+                        }
+                        if (!invId) return false;
+                        const res = await fetch('/api/invoices/' + encodeURIComponent(invId) + '/pdf');
                         if (!res.ok) return false;
                         const blob = await res.blob();
                         return blob.size > 1000 && blob.type.includes('pdf');
@@ -738,10 +790,27 @@ class SEC10FinalVerificationSuite:
                 hsts_val = resp1.headers.get("strict-transport-security")
                 hsts_ok = (hsts_val == "max-age=31536000; includeSubDomains")
 
-            # 2. Verify Secure, HttpOnly, and SameSite cookie attributes on HTTPS login
+            # 2. Verify Secure, HttpOnly, and SameSite cookie attributes on HTTPS login using isolated disposable user
+            https_email = f"https_disp_{secrets.token_hex(6)}@disposable.local"
+            https_pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+            reg_req = urllib.request.Request(
+                f"https://127.0.0.1:{https_port}/api/auth/register",
+                data=json.dumps({
+                    "name": "TLS Operator",
+                    "email": https_email,
+                    "password": https_pw,
+                    "company": "TLS Verify Corp"
+                }).encode(),
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(reg_req, context=ssl_ctx, timeout=3) as reg_resp:
+                reg_uid = json.loads(reg_resp.read().decode()).get("user", {}).get("id")
+                if reg_uid:
+                    self.created_test_user_ids.append(int(reg_uid))
+
             login_payload = json.dumps({
-                "email": TEST_AUTH_EMAIL,
-                "password": TEST_AUTH_PASSWORD
+                "email": https_email,
+                "password": https_pw
             }).encode()
             login_req = urllib.request.Request(
                 f"https://127.0.0.1:{https_port}/api/auth/login",
@@ -823,6 +892,7 @@ class SEC10FinalVerificationSuite:
 
         finally:
             https_proc.kill()
+            self.cleanup_disposable_users()
 
     # =========================================================================
     # PART 4: Credential Protection Audit

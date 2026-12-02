@@ -20,6 +20,7 @@ Provides MySQL-backed shared rate limiting for authentication endpoints:
 """
 
 import os
+import time
 import hmac
 import hashlib
 import random
@@ -31,11 +32,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from backend.database import engine, is_mysql_mode
+from backend.security_config import require_validated_secret, sanitize_sensitive_text
 
 logger = logging.getLogger("bizops.rate_limiter")
 
-# Dedicated secret salt for rate-limit identifier hashing
-RATE_LIMIT_SALT = os.environ.get("RATE_LIMIT_SALT", "bizops_rate_limit_salt_sec08_v2")
+# Dedicated secret salt for rate-limit identifier hashing (required from environment; zero hardcoded fallback)
+RATE_LIMIT_SALT = require_validated_secret("RATE_LIMIT_SALT")
 
 # Default trusted proxy IPs (loopback addresses and configured reverse proxies)
 DEFAULT_TRUSTED_PROXIES: Set[str] = {
@@ -186,12 +188,13 @@ class DistributedRateLimiter:
                     return attempts >= limit
                 return False
         except Exception as exc:
+            safe_exc = sanitize_sensitive_text(str(exc))
             logger.critical(
                 "Rate limit storage error in is_rate_limited for key %s: %s. Enforcing fail-closed.",
                 full_key,
-                exc,
+                safe_exc,
             )
-            raise RateLimitStorageError(f"Database error in rate limit storage: {exc}") from exc
+            raise RateLimitStorageError(f"Database error in rate limit storage: {safe_exc}") from exc
 
     def get_remaining_seconds(self, raw_key: str, threshold: Optional[int] = None) -> int:
         """Return seconds until the rate limit expires (0 if not limited or no record)."""
@@ -214,12 +217,13 @@ class DistributedRateLimiter:
                     return max(1, rem)
                 return 0
         except Exception as exc:
+            safe_exc = sanitize_sensitive_text(str(exc))
             logger.critical(
                 "Rate limit storage error in get_remaining_seconds for key %s: %s. Enforcing fail-closed.",
                 full_key,
-                exc,
+                safe_exc,
             )
-            raise RateLimitStorageError(f"Database error in rate limit storage: {exc}") from exc
+            raise RateLimitStorageError(f"Database error in rate limit storage: {safe_exc}") from exc
 
     def record_attempt(self, raw_key: str, window_seconds: Optional[int] = None) -> int:
         """
@@ -227,113 +231,126 @@ class DistributedRateLimiter:
         - If new or expired: sets attempts = 1, resets window.
         - If active window: increments attempts by 1.
         Uses MySQL INSERT ... ON DUPLICATE KEY UPDATE with row-level locks.
+        Retries transient InnoDB deadlock (1213) up to 3 times while remaining strictly
+        fail-closed if storage is unavailable or deadlocks persist.
         Enforces storage ceiling: rejects allocation of new keys if capacity is exhausted,
         while preserving all active unexpired counters without deletion.
         """
         win = window_seconds or self.window_seconds
         full_key = self._make_key(raw_key)
-        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-        exp_utc = now_utc + timedelta(seconds=win)
 
-        try:
-            with engine.begin() as conn:
-                # 1. Check if the key already exists in storage
-                existing_row = conn.execute(
-                    text("SELECT attempts, expires_at FROM rate_limits WHERE rate_key = :key"),
-                    {"key": full_key}
-                ).fetchone()
+        for attempt_i in range(3):
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            exp_utc = now_utc + timedelta(seconds=win)
 
-                # If key does NOT exist, allocating a new row increases storage.
-                # Enforce storage ceiling to protect database capacity with race-safe lock:
-                if existing_row is None:
-                    locked = _acquire_alloc_lock(conn)
-                    try:
-                        double_check = conn.execute(
-                            text("SELECT attempts, expires_at FROM rate_limits WHERE rate_key = :key"),
-                            {"key": full_key}
-                        ).fetchone()
-                        if double_check is None:
-                            count_clause = "FOR SHARE" if is_mysql_mode() else ""
-                            count = conn.execute(text(f"SELECT COUNT(*) FROM rate_limits {count_clause}")).scalar() or 0
-                            if count >= self.max_storage_records:
-                                # Attempt to prune expired rows first
-                                if is_mysql_mode():
-                                    conn.execute(text("DELETE FROM rate_limits WHERE expires_at < :now LIMIT 1000"), {"now": now_utc})
-                                else:
-                                    conn.execute(
-                                        text("DELETE FROM rate_limits WHERE rate_key IN "
-                                             "(SELECT rate_key FROM rate_limits WHERE expires_at < :now LIMIT 1000)"),
-                                        {"now": now_utc}
-                                    )
+            try:
+                with engine.begin() as conn:
+                    # 1. Check if the key already exists in storage
+                    existing_row = conn.execute(
+                        text("SELECT attempts, expires_at FROM rate_limits WHERE rate_key = :key"),
+                        {"key": full_key}
+                    ).fetchone()
+
+                    # If key does NOT exist, allocating a new row increases storage.
+                    # Enforce storage ceiling to protect database capacity with race-safe lock:
+                    if existing_row is None:
+                        locked = _acquire_alloc_lock(conn)
+                        try:
+                            double_check = conn.execute(
+                                text("SELECT attempts, expires_at FROM rate_limits WHERE rate_key = :key"),
+                                {"key": full_key}
+                            ).fetchone()
+                            if double_check is None:
+                                count_clause = "FOR SHARE" if is_mysql_mode() else ""
                                 count = conn.execute(text(f"SELECT COUNT(*) FROM rate_limits {count_clause}")).scalar() or 0
                                 if count >= self.max_storage_records:
-                                    logger.critical(
-                                        "Rate limit storage capacity exhausted (%d/%d records). "
-                                        "Active counters preserved; rejecting allocation of new key %s.",
-                                        count, self.max_storage_records, full_key
-                                    )
-                                    raise RateLimitStorageError(
-                                        f"Rate limit storage capacity exhausted ({count}/{self.max_storage_records}). "
-                                        "Unable to allocate new rate-limit key."
-                                    )
-                    finally:
-                        if locked:
-                            _release_alloc_lock(conn)
+                                    # Attempt to prune expired rows first
+                                    if is_mysql_mode():
+                                        conn.execute(text("DELETE FROM rate_limits WHERE expires_at < :now LIMIT 1000"), {"now": now_utc})
+                                    else:
+                                        conn.execute(
+                                            text("DELETE FROM rate_limits WHERE rate_key IN "
+                                                 "(SELECT rate_key FROM rate_limits WHERE expires_at < :now LIMIT 1000)"),
+                                            {"now": now_utc}
+                                        )
+                                    count = conn.execute(text(f"SELECT COUNT(*) FROM rate_limits {count_clause}")).scalar() or 0
+                                    if count >= self.max_storage_records:
+                                        logger.critical(
+                                            "Rate limit storage capacity exhausted (%d/%d records). "
+                                            "Active counters preserved; rejecting allocation of new key %s.",
+                                            count, self.max_storage_records, full_key
+                                        )
+                                        raise RateLimitStorageError(
+                                            f"Rate limit storage capacity exhausted ({count}/{self.max_storage_records}). "
+                                            "Unable to allocate new rate-limit key."
+                                        )
+                        finally:
+                            if locked:
+                                _release_alloc_lock(conn)
 
-                # 2. Key exists or capacity is available: perform atomic upsert
-                if is_mysql_mode():
-                    conn.execute(
-                        text(
-                            """
-                            INSERT INTO rate_limits (rate_key, attempts, first_attempt_at, last_attempt_at, expires_at, created_at, updated_at)
-                            VALUES (:key, 1, :now, :now, :exp, :now, :now)
-                            ON DUPLICATE KEY UPDATE
-                                attempts = IF(expires_at <= :now, 1, attempts + 1),
-                                first_attempt_at = IF(expires_at <= :now, :now, first_attempt_at),
-                                expires_at = IF(expires_at <= :now, :exp, expires_at),
-                                last_attempt_at = :now,
-                                updated_at = :now;
-                            """
-                        ),
-                        {"key": full_key, "now": now_utc, "exp": exp_utc},
-                    )
-                else:
-                    # SQLite support for development / tests
-                    conn.execute(
-                        text(
-                            """
-                            INSERT INTO rate_limits (rate_key, attempts, first_attempt_at, last_attempt_at, expires_at, created_at, updated_at)
-                            VALUES (:key, 1, :now, :now, :exp, :now, :now)
-                            ON CONFLICT(rate_key) DO UPDATE SET
-                                attempts = CASE WHEN expires_at <= :now THEN 1 ELSE attempts + 1 END,
-                                first_attempt_at = CASE WHEN expires_at <= :now THEN :now ELSE first_attempt_at END,
-                                expires_at = CASE WHEN expires_at <= :now THEN :exp ELSE expires_at END,
-                                last_attempt_at = :now,
-                                updated_at = :now;
-                            """
-                        ),
-                        {"key": full_key, "now": now_utc, "exp": exp_utc},
-                    )
+                    # 2. Key exists or capacity is available: perform atomic upsert
+                    if is_mysql_mode():
+                        conn.execute(
+                            text(
+                                """
+                                INSERT INTO rate_limits (rate_key, attempts, first_attempt_at, last_attempt_at, expires_at, created_at, updated_at)
+                                VALUES (:key, 1, :now, :now, :exp, :now, :now)
+                                ON DUPLICATE KEY UPDATE
+                                    attempts = IF(expires_at <= :now, 1, attempts + 1),
+                                    first_attempt_at = IF(expires_at <= :now, :now, first_attempt_at),
+                                    expires_at = IF(expires_at <= :now, :exp, expires_at),
+                                    last_attempt_at = :now,
+                                    updated_at = :now;
+                                """
+                            ),
+                            {"key": full_key, "now": now_utc, "exp": exp_utc},
+                        )
+                    else:
+                        # SQLite support for development / tests
+                        conn.execute(
+                            text(
+                                """
+                                INSERT INTO rate_limits (rate_key, attempts, first_attempt_at, last_attempt_at, expires_at, created_at, updated_at)
+                                VALUES (:key, 1, :now, :now, :exp, :now, :now)
+                                ON CONFLICT(rate_key) DO UPDATE SET
+                                    attempts = CASE WHEN expires_at <= :now THEN 1 ELSE attempts + 1 END,
+                                    first_attempt_at = CASE WHEN expires_at <= :now THEN :now ELSE first_attempt_at END,
+                                    expires_at = CASE WHEN expires_at <= :now THEN :exp ELSE expires_at END,
+                                    last_attempt_at = :now,
+                                    updated_at = :now;
+                                """
+                            ),
+                            {"key": full_key, "now": now_utc, "exp": exp_utc},
+                        )
 
-                # Fetch updated attempt count
-                val = conn.execute(
-                    text("SELECT attempts FROM rate_limits WHERE rate_key = :key"),
-                    {"key": full_key},
-                ).scalar()
+                    # Fetch updated attempt count
+                    val = conn.execute(
+                        text("SELECT attempts FROM rate_limits WHERE rate_key = :key"),
+                        {"key": full_key},
+                    ).scalar()
 
-            # Probabilistic bounded cleanup of expired records
-            if random.random() < self.cleanup_chance:
-                self.cleanup_expired(limit=500)
+                # Probabilistic bounded cleanup of expired records
+                if random.random() < self.cleanup_chance:
+                    self.cleanup_expired(limit=500)
 
-            return val or 1
+                return val or 1
 
-        except Exception as exc:
-            logger.critical(
-                "Rate limit storage error in record_attempt for key %s: %s. Enforcing fail-closed.",
-                full_key,
-                exc,
-            )
-            raise RateLimitStorageError(f"Database error in rate limit storage: {exc}") from exc
+            except RateLimitStorageError:
+                raise
+            except Exception as exc:
+                err_str = str(exc)
+                if ("1213" in err_str or "Deadlock" in err_str) and attempt_i < 2:
+                    time.sleep(0.015 * (attempt_i + 1) + random.uniform(0.0, 0.015))
+                    continue
+                safe_exc = sanitize_sensitive_text(err_str)
+                logger.critical(
+                    "Rate limit storage error in record_attempt for key %s: %s. Enforcing fail-closed.",
+                    full_key,
+                    safe_exc,
+                )
+                raise RateLimitStorageError(f"Database error in rate limit storage: {safe_exc}") from exc
+
+        raise RateLimitStorageError(f"Database deadlock persisted in rate limit storage for key {full_key}")
 
     def reserve(
         self,
@@ -476,6 +493,10 @@ class DistributedRateLimiter:
                     ).fetchone()
 
                     curr_attempts, expires_at = row[0], row[1]
+                    if isinstance(expires_at, str):
+                        expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                    if getattr(expires_at, "tzinfo", None) is not None:
+                        expires_at = expires_at.replace(tzinfo=None)
                     rem = max(1, int((expires_at - now_utc).total_seconds()))
 
                     if curr_attempts <= max_attempts:
@@ -490,12 +511,13 @@ class DistributedRateLimiter:
                 if "1213" in err_str or "Deadlock" in err_str:
                     time.sleep(0.01 * (attempt_i + 1))
                     continue
+                safe_exc = sanitize_sensitive_text(err_str)
                 logger.critical(
                     "Rate limit storage error in reserve for key %s: %s. Enforcing fail-closed.",
                     full_key,
-                    exc,
+                    safe_exc,
                 )
-                raise RateLimitStorageError(f"Database error in rate limit storage: {exc}") from exc
+                raise RateLimitStorageError(f"Database error in rate limit storage: {safe_exc}") from exc
 
         # If all 3 deadlock retries failed
         raise RateLimitStorageError(f"Database deadlock persisted in rate limit storage for key {full_key}")
@@ -597,8 +619,9 @@ class DistributedRateLimiter:
                     "window_seconds": self.window_seconds,
                 }
         except Exception as exc:
-            logger.critical("Database error in get_status for key %s: %s", full_key, exc)
-            raise RateLimitStorageError(f"Database error in get_status: {exc}") from exc
+            safe_exc = sanitize_sensitive_text(str(exc))
+            logger.critical("Database error in get_status for key %s: %s", full_key, safe_exc)
+            raise RateLimitStorageError(f"Database error in get_status: {safe_exc}") from exc
 
 
 # ============================================================
@@ -794,7 +817,7 @@ class ResourceRateLimiter:
         except RateLimitStorageError as rse:
             logger.critical(
                 "Rate limit storage error for %s (user %s): %s. Enforcing fail-closed 503.",
-                self.resource_name, user_id, rse
+                self.resource_name, user_id, sanitize_sensitive_text(str(rse))
             )
             raise HTTPException(
                 status_code=503,
@@ -804,7 +827,7 @@ class ResourceRateLimiter:
         except Exception as exc:
             logger.critical(
                 "Unexpected error in rate limiter for %s (user %s): %s. Enforcing fail-closed 503.",
-                self.resource_name, user_id, exc
+                self.resource_name, user_id, sanitize_sensitive_text(str(exc))
             )
             raise HTTPException(
                 status_code=503,

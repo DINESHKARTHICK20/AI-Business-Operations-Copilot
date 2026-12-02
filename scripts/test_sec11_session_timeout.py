@@ -46,8 +46,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 os.environ["USE_MYSQL"] = "true"
 
-TEST_AUTH_EMAIL = os.environ.get("TEST_AUTH_EMAIL", "dinesh@test.com")
-TEST_AUTH_PASSWORD = os.environ.get("TEST_AUTH_PASSWORD", "password123")
+# Dynamic disposable credentials generated per test run (zero hardcoded passwords)
 
 from starlette.testclient import TestClient
 from backend.ai_backend import (
@@ -128,13 +127,28 @@ class SEC11SessionTimeoutTestSuite:
         self.disposable_tokens.clear()
         self.disposable_user_ids.clear()
 
+    def create_disposable_user(self):
+        email = f"sec11_disp_{secrets.token_hex(6)}@disposable.local"
+        pw = f"K9#vQ4${secrets.token_urlsafe(12)}!7"
+        r = self.client.post("/api/auth/register", json={
+            "name": "Timeout Operator",
+            "email": email,
+            "password": pw,
+            "company": "Delta Operations Corp",
+        })
+        uid = r.json().get("user", {}).get("id")
+        if uid:
+            self.disposable_user_ids.append(uid)
+        return uid, email, pw
+
     # -------------------------------------------------------------------------
     # Scenario 1: Normal login succeeds
     # -------------------------------------------------------------------------
     def test_01_normal_login(self):
+        uid, email, pw = self.create_disposable_user()
         res = self.client.post("/api/auth/login", json={
-            "email": TEST_AUTH_EMAIL,
-            "password": TEST_AUTH_PASSWORD
+            "email": email,
+            "password": pw
         })
         passed = (res.status_code == 200)
         token = res.cookies.get("session_token")
@@ -393,7 +407,8 @@ class SEC11SessionTimeoutTestSuite:
         worker2 = TestClient(app)
 
         # Worker 1 logs in
-        login_res = worker1.post("/api/auth/login", json={"email": TEST_AUTH_EMAIL, "password": TEST_AUTH_PASSWORD})
+        _, disp_email, disp_pw = self.create_disposable_user()
+        login_res = worker1.post("/api/auth/login", json={"email": disp_email, "password": disp_pw})
         tok = login_res.cookies.get("session_token")
         self.disposable_tokens.append(tok)
 
@@ -510,7 +525,7 @@ class SEC11SessionTimeoutTestSuite:
             "--disable-background-networking",
             "--disable-sync",
             "--disable-translate",
-            "http://localhost:5173/"
+            "http://127.0.0.1:5173/"
         ]
         chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         await asyncio.sleep(2.0)
@@ -570,17 +585,18 @@ class SEC11SessionTimeoutTestSuite:
 
                 await send("Page.enable")
                 await send("Runtime.enable")
-                await send("Page.navigate", {"url": "http://localhost:5173/"})
+                await send("Page.navigate", {"url": "http://127.0.0.1:5173/"})
                 await asyncio.sleep(2.5)
 
-                # Login via browser fetch
+                # Register + login disposable user via browser fetch
+                _, br_email, br_pw = self.create_disposable_user()
                 login_ok = await eval_js(f"""
                     (async () => {{
                         try {{
                             const res = await fetch('/api/auth/login', {{
                                 method: 'POST',
                                 headers: {{ 'Content-Type': 'application/json' }},
-                                body: JSON.stringify({{ email: '{TEST_AUTH_EMAIL}', password: '{TEST_AUTH_PASSWORD}' }})
+                                body: JSON.stringify({{ email: '{br_email}', password: '{br_pw}' }})
                             }});
                             return res.ok;
                         }} catch (e) {{
@@ -738,7 +754,10 @@ class SEC11SessionTimeoutTestSuite:
 
 if __name__ == "__main__":
     suite = SEC11SessionTimeoutTestSuite()
-    out = suite.run_all()
-    if out["passed"] != out["total"]:
-        sys.exit(1)
+    try:
+        out = suite.run_all()
+        if out["passed"] != out["total"]:
+            sys.exit(1)
+    finally:
+        suite.cleanup()
     sys.exit(0)
