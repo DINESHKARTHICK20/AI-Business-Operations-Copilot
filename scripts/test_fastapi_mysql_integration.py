@@ -29,6 +29,7 @@ from starlette.testclient import TestClient
 from backend.ai_backend import app
 from backend.database import engine, is_mysql_mode
 from sqlalchemy import text
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)-5.5s [%(name)s] %(message)s")
 logger = logging.getLogger("bizops.fastapi_mysql_test")
@@ -98,6 +99,7 @@ class FastAPIMySQLIntegrationSuite:
     def run_all_tests(self) -> Dict[str, Any]:
         logger.info("Starting FastAPI Backend MySQL Staging Integration Test Suite...")
 
+        pre_baseline = capture_db_baseline(engine)
         with engine.connect() as conn:
             u1_act_before = conn.execute(
                 text("SELECT COUNT(*) FROM business_activities WHERE user_id = 1;")
@@ -594,37 +596,30 @@ class FastAPIMySQLIntegrationSuite:
         # ---------------------------------------------------------
         self.cleanup_disposable_test_data()
 
+        post_baseline = capture_db_baseline(engine)
+        parity_ok, parity_diff = compare_db_baselines(
+            pre_baseline,
+            post_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+        )
         with engine.connect() as conn:
-            final_user_cnt = conn.execute(text("SELECT COUNT(*) FROM users;")).scalar()
-            final_cust_cnt = conn.execute(text("SELECT COUNT(*) FROM customers;")).scalar()
-            final_prod_cnt = conn.execute(text("SELECT COUNT(*) FROM products;")).scalar()
-            final_inv_cnt = conn.execute(text("SELECT COUNT(*) FROM invoices;")).scalar()
-            final_archive_cnt = conn.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive;")).scalar()
-            final_inv_amt = Decimal(str(conn.execute(text("SELECT SUM(amount_num) FROM invoices;")).scalar()))
             u1_act_after = conn.execute(text("SELECT COUNT(*) FROM business_activities WHERE user_id = 1;")).scalar()
 
-        no_contamination = (
-            final_user_cnt == 81
-            and final_cust_cnt == 31
-            and final_prod_cnt == 24
-            and final_inv_cnt == 49
-            and final_archive_cnt == 8
-            and final_inv_amt == Decimal("14245982.00")
-            and u1_act_after == u1_act_before
-        )
+        no_contamination = parity_ok and (u1_act_after == u1_act_before)
 
         self.record_test(
             "TEST-17",
             "Post-Test Data Cleanliness & Zero Genuine User Activity Mutation",
             no_contamination,
             {
-                "users_count": final_user_cnt,
-                "customers_count": final_cust_cnt,
-                "products_count": final_prod_cnt,
-                "invoices_count": final_inv_cnt,
-                "legacy_orphans_count": final_archive_cnt,
-                "invoices_amount_sum": float(final_inv_amt),
-                "u1_activity_drift": u1_act_after - u1_act_before
+                "users_count": post_baseline["counts"].get("users"),
+                "customers_count": post_baseline["counts"].get("customers"),
+                "products_count": post_baseline["counts"].get("products"),
+                "invoices_count": post_baseline["counts"].get("invoices"),
+                "legacy_orphans_count": post_baseline["counts"].get("legacy_orphans_archive"),
+                "invoice_sum": post_baseline["financial"].get("sum_amount_num"),
+                "u1_activity_drift": u1_act_after - u1_act_before,
+                "baseline_diff": parity_diff,
             }
         )
 

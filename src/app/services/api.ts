@@ -268,6 +268,7 @@ export interface CopilotResponse {
 }
 
 export interface ReportData {
+  report_type?: string;
   headers: string[];
   rows: (string | number)[][];
   summary: Array<{ label: string; value: string }>;
@@ -782,8 +783,15 @@ export const api = {
   },
 
   // Reports
-  async getReport(reportType: string): Promise<ReportData> {
-    return request<ReportData>(`/api/reports/${encodeURIComponent(reportType)}`);
+  async getReport(
+    reportType: string,
+    filters?: { startDate?: string; endDate?: string }
+  ): Promise<ReportData> {
+    const params = new URLSearchParams();
+    if (filters?.startDate) params.append("start_date", filters.startDate);
+    if (filters?.endDate) params.append("end_date", filters.endDate);
+    const qs = params.toString();
+    return request<ReportData>(`/api/reports/${encodeURIComponent(reportType)}${qs ? `?${qs}` : ""}`);
   },
 
   // Profit Analyzer

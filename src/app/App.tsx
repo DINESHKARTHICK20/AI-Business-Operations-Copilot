@@ -106,8 +106,6 @@ type Page =
   | "notifications" | "settings" | "profile" | "pricing"
   | "design-system" | "profit";
 
-// ─── Fallback Initial Data ───────────────────────────────────────────────────
-
 // ─── Initial Dynamic Defaults ────────────────────────────────────────────────
 
 const initialRevenueData: Array<{ month: string; revenue: number; expenses: number; profit: number }> = [];
@@ -115,11 +113,7 @@ const initialDailyData: Array<{ day: string; sales: number; orders: number }> = 
 const initialCustomerGrowth: Array<{ month: string; new: number; returning: number }> = [];
 const initialProductPieData: Array<{ name: string; value: number; color: string }> = [];
 
-const fallbackCustomers: Customer[] = [];
-const fallbackProducts: Product[] = [];
-const fallbackInvoices: Invoice[] = [];
-const fallbackEmployees: Employee[] = [];
-const notifications: Array<{ id: number; type: string; title: string; desc: string; time: string; read: boolean }> = [];
+const emptyNotifications: Array<{ id: number; type: string; title: string; desc: string; time: string; read: boolean }> = [];
 
 const chatHistory: Array<{ id: number; title: string; time: string }> = [];
 
@@ -1672,7 +1666,7 @@ function DashboardPage({ setPage, user }: { setPage: (p: Page) => void; user: Us
               <option>Dec</option>
             </select>
           </div>
-          {currentRevenueData.length > 0 ? (
+          {currentRevenueData.some((d: any) => (d.revenue || 0) > 0 || (d.expenses || 0) > 0) ? (
             <ResponsiveContainer width="100%" height={220}>
               <AreaChart data={currentRevenueData}>
                 <CartesianGrid key="cg" strokeDasharray="3 3" stroke="#f1f5f9" />
@@ -2721,6 +2715,70 @@ function ActionCenterPage({ setPage }: { setPage: (page: Page) => void }) {
   );
 }
 
+// ─── Safe Content Rendering & HTML Escaping Utilities ────────────────────────
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isSafeLinkUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:");
+}
+
+function renderSafeInlineMarkdown(line: string): React.ReactNode {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keyCounter = 0;
+
+  while ((match = pattern.exec(line)) !== null) {
+    if (match.index > lastIdx) {
+      tokens.push(line.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      tokens.push(<strong key={`b-${keyCounter++}`}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      tokens.push(<em key={`i-${keyCounter++}`}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith("[")) {
+      const sepIdx = token.indexOf("](");
+      const label = token.slice(1, sepIdx);
+      const url = token.slice(sepIdx + 2, -1);
+      if (isSafeLinkUrl(url)) {
+        tokens.push(
+          <a
+            key={`a-${keyCounter++}`}
+            href={url.trim()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline text-indigo-600 hover:text-indigo-800"
+          >
+            {label}
+          </a>
+        );
+      } else {
+        tokens.push(label);
+      }
+    }
+    lastIdx = pattern.lastIndex;
+  }
+
+  if (lastIdx < line.length) {
+    tokens.push(line.slice(lastIdx));
+  }
+  return tokens.length > 0 ? tokens : line;
+}
+
 // ─── AI Copilot Page ──────────────────────────────────────────────────────────
 
 function AICopilotPage() {
@@ -2832,13 +2890,18 @@ function AICopilotPage() {
               <div className={`max-w-2xl ${msg.role === "user" ? "bg-gradient-to-r from-indigo-500 to-violet-600 text-white rounded-2xl rounded-tr-sm px-4 py-3" : "bg-slate-50 rounded-2xl rounded-tl-sm px-4 py-3 border border-slate-100"}`}>
                 <div className={`text-sm leading-relaxed whitespace-pre-line ${msg.role === "user" ? "text-white" : "text-slate-700"}`}>
                   {msg.content.split("\n").map((line, j) => {
-                    if (line.startsWith("**") && line.endsWith("**")) {
-                      return <p key={j} className="font-semibold mt-1">{line.slice(2, -2)}</p>;
+                    if (line.startsWith("**") && line.endsWith("**") && line.length > 4) {
+                      return <p key={j} className="font-semibold mt-1">{renderSafeInlineMarkdown(line.slice(2, -2))}</p>;
                     }
                     if (line.startsWith("- ")) {
-                      return <p key={j} className="flex items-start gap-1.5 mt-1"><span className="mt-1 text-indigo-400 shrink-0">•</span><span dangerouslySetInnerHTML={{ __html: line.slice(2).replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') }} /></p>;
+                      return (
+                        <p key={j} className="flex items-start gap-1.5 mt-1">
+                          <span className="mt-1 text-indigo-400 shrink-0">•</span>
+                          <span>{renderSafeInlineMarkdown(line.slice(2))}</span>
+                        </p>
+                      );
                     }
-                    return <p key={j} className={j > 0 ? "mt-1" : ""} dangerouslySetInnerHTML={{ __html: line.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') }} />;
+                    return <p key={j} className={j > 0 ? "mt-1" : ""}>{renderSafeInlineMarkdown(line)}</p>;
                   })}
                 </div>
 
@@ -3052,10 +3115,10 @@ function CustomersPage() {
       {/* Analytics cards */}
       <div className="grid grid-cols-4 gap-4">
         {[
-          { label: "Total Customers", value: `${customersList.length}`, change: "+8%", icon: Users, color: "bg-indigo-500" },
-          { label: "Active Customers", value: `${customersList.filter(c => c.status === "Active").length}`, change: "+12%", icon: CheckCircle, color: "bg-emerald-500" },
-          { label: "At Risk", value: `${customersList.filter(c => c.status === "At Risk" || c.churn > 50).length}`, change: "+2", icon: AlertTriangle, color: "bg-amber-500" },
-          { label: "Avg Churn Risk", value: `${Math.round(customersList.reduce((s, c) => s + c.churn, 0) / Math.max(1, customersList.length))}%`, change: "-4%", icon: RotateCcw, color: "bg-violet-500" },
+          { label: "Total Customers", value: `${customersList.length}`, change: customersList.length > 0 ? "Live DB count" : "No records", icon: Users, color: "bg-indigo-500" },
+          { label: "Active Customers", value: `${customersList.filter(c => c.status === "Active").length}`, change: customersList.length > 0 ? `${Math.round((customersList.filter(c => c.status === "Active").length / customersList.length) * 100)}% active` : "0%", icon: CheckCircle, color: "bg-emerald-500" },
+          { label: "At Risk", value: `${customersList.filter(c => c.status === "At Risk" || c.churn > 50).length}`, change: customersList.filter(c => c.status === "At Risk" || c.churn > 50).length > 0 ? "Needs review" : "None", icon: AlertTriangle, color: "bg-amber-500" },
+          { label: "Avg Churn Risk", value: `${Math.round(customersList.reduce((s, c) => s + c.churn, 0) / Math.max(1, customersList.length))}%`, change: customersList.length > 0 ? "ML-scored" : "No data", icon: RotateCcw, color: "bg-violet-500" },
         ].map(c => <KPICard key={c.label} title={c.label} value={c.value} change={c.change} icon={c.icon} color={c.color} />)}
       </div>
 
@@ -3717,10 +3780,10 @@ function InventoryPage() {
 
       <div className="grid grid-cols-4 gap-4">
         {[
-          { title: "Total Products", value: `${productsList.length}`, change: "+5%", icon: Package, color: "bg-indigo-500" },
-          { title: "In Stock", value: `${productsList.filter(p => p.status === "In Stock").length}`, change: "+3%", icon: CheckCircle, color: "bg-emerald-500" },
-          { title: "Low Stock", value: `${productsList.filter(p => p.status === "Low Stock").length}`, change: "+1", icon: AlertTriangle, color: "bg-amber-500" },
-          { title: "Critical / Out", value: `${productsList.filter(p => p.status === "Critical" || p.status === "Out of Stock").length}`, change: "-1", icon: X, color: "bg-red-500" },
+          { title: "Total Products", value: `${productsList.length}`, change: productsList.length > 0 ? "Live catalog" : "No items", icon: Package, color: "bg-indigo-500" },
+          { title: "In Stock", value: `${productsList.filter(p => p.status === "In Stock").length}`, change: productsList.length > 0 ? `${Math.round((productsList.filter(p => p.status === "In Stock").length / productsList.length) * 100)}% healthy` : "0%", icon: CheckCircle, color: "bg-emerald-500" },
+          { title: "Low Stock", value: `${productsList.filter(p => p.status === "Low Stock").length}`, change: productsList.filter(p => p.status === "Low Stock").length > 0 ? "Reorder soon" : "None", icon: AlertTriangle, color: "bg-amber-500" },
+          { title: "Critical / Out", value: `${productsList.filter(p => p.status === "Critical" || p.status === "Out of Stock").length}`, change: productsList.filter(p => p.status === "Critical" || p.status === "Out of Stock").length > 0 ? "Urgent" : "None", icon: X, color: "bg-red-500" },
         ].map(c => <KPICard key={c.title} {...c} />)}
       </div>
       <div className="flex gap-5">
@@ -4033,7 +4096,7 @@ async function downloadInvoicePDF(inv: Invoice, companyName = "AI Business Opera
 }
 
 function InvoicesPage() {
-  const [invoicesList, setInvoicesList] = useState<Invoice[]>(fallbackInvoices);
+  const [invoicesList, setInvoicesList] = useState<Invoice[]>([]);
   const [customersList, setCustomersList] = useState<Customer[]>([]);
   const [productsList, setProductsList] = useState<Product[]>([]);
   const [preview, setPreview] = useState<Invoice | null>(null);
@@ -4508,7 +4571,7 @@ function InvoicesPage() {
                     <span>Subtotal</span>
                     <span>₹{preview.subtotal.toLocaleString()}</span>
                   </div>
-                  {preview.tax ? (
+                  {(preview.tax !== undefined && preview.tax !== null) ? (
                     <div className="flex justify-between text-slate-500">
                       <span>Tax ({preview.tax}%)</span>
                       <span>+₹{((preview.subtotal * preview.tax) / 100).toLocaleString()}</span>
@@ -4904,10 +4967,10 @@ function EmployeesPage() {
 
       <div className="grid grid-cols-4 gap-4">
         {[
-          { title: "Total Employees", value: `${employeesList.length}`, change: "+2", icon: Users, color: "bg-indigo-500" },
-          { title: "Active Today", value: `${employeesList.filter(e => e.status === "Active").length}`, change: "+3", icon: CheckCircle, color: "bg-emerald-500" },
-          { title: "On Leave", value: `${employeesList.filter(e => e.status === "On Leave").length}`, change: "0", icon: Calendar, color: "bg-amber-500" },
-          { title: "Avg Performance", value: `${Math.round(employeesList.reduce((s, e) => s + e.performance, 0) / Math.max(1, employeesList.length))}%`, change: "+1.2%", icon: Award, color: "bg-violet-500" },
+          { title: "Total Employees", value: `${employeesList.length}`, change: employeesList.length > 0 ? "Live roster" : "No staff", icon: Users, color: "bg-indigo-500" },
+          { title: "Active Today", value: `${employeesList.filter(e => e.status === "Active").length}`, change: employeesList.length > 0 ? `${Math.round((employeesList.filter(e => e.status === "Active").length / employeesList.length) * 100)}% active` : "0%", icon: CheckCircle, color: "bg-emerald-500" },
+          { title: "On Leave", value: `${employeesList.filter(e => e.status === "On Leave").length}`, change: employeesList.filter(e => e.status === "On Leave").length > 0 ? "Leave active" : "None", icon: Calendar, color: "bg-amber-500" },
+          { title: "Avg Performance", value: `${employeesList.length > 0 ? Math.round(employeesList.reduce((s, e) => s + e.performance, 0) / employeesList.length) : 0}%`, change: employeesList.length > 0 ? "Reviewed" : "No data", icon: Award, color: "bg-violet-500" },
         ].map(c => <KPICard key={c.title} {...c} />)}
       </div>
       <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
@@ -5195,7 +5258,8 @@ function EmployeesPage() {
 // ─── Reports Page ─────────────────────────────────────────────────────────────
 
 function downloadCSV(filename: string, headers: string[], rows: (string | number)[][]) {
-  const csv = [headers.join(","), ...rows.map(r => r.map(c => `"${c}"`).join(","))].join("\n");
+  const escCell = (val: unknown) => `"${String(val ?? "").replace(/"/g, '""')}"`;
+  const csv = [headers.map(escCell).join(","), ...rows.map(r => r.map(escCell).join(","))].join("\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -5208,15 +5272,18 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
 function downloadPDF(reportName: string, rows: { label: string; value: string }[], companyName?: string) {
   const date = new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "long", year: "numeric" });
   const comp = companyName || "AI Business Operations Copilot";
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>${reportName}</title>
+  const safeReportName = escapeHtml(reportName);
+  const safeComp = escapeHtml(comp);
+  const safeDate = escapeHtml(date);
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>${safeReportName}</title>
   <style>body{font-family:Arial,sans-serif;margin:40px;color:#1e293b}h1{color:#4f46e5;font-size:22px;margin-bottom:4px}
   .meta{color:#64748b;font-size:13px;margin-bottom:28px}table{width:100%;border-collapse:collapse;font-size:14px}
   th{background:#f1f5f9;text-align:left;padding:10px 14px;font-weight:600;color:#475569;border-bottom:2px solid #e2e8f0}
   td{padding:10px 14px;border-bottom:1px solid #f1f5f9}tr:hover td{background:#f8fafc}
   .footer{margin-top:32px;font-size:11px;color:#94a3b8;text-align:center}</style></head>
-  <body><h1>${reportName}</h1><p class="meta">${comp} &nbsp;|&nbsp; Generated: ${date}</p>
+  <body><h1>${safeReportName}</h1><p class="meta">${safeComp} &nbsp;|&nbsp; Generated: ${safeDate}</p>
   <table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody>
-  ${rows.map(r => `<tr><td>${r.label}</td><td>${r.value}</td></tr>`).join("")}
+  ${rows.map(r => `<tr><td>${escapeHtml(r.label)}</td><td>${escapeHtml(r.value)}</td></tr>`).join("")}
   </tbody></table><p class="footer">AI Business Operations Copilot &mdash; Confidential</p></body></html>`;
   const blob = new Blob([html], { type: "text/html;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
@@ -5228,44 +5295,71 @@ function downloadPDF(reportName: string, rows: { label: string; value: string }[
 }
 
 function ReportsPage({ user }: { user?: UserSession | null }) {
-  const [activeReport, setActiveReport] = useState("Revenue Report");
-  const [reportDataState, setReportDataState] = useState<ReportData | null>(null);
-
   const templates = [
-    { name: "Revenue Report", icon: DollarSign, desc: "Monthly P&L, revenue breakdown, trend analysis" },
-    { name: "Customer Report", icon: Users, desc: "Customer growth, churn, LTV, segmentation" },
-    { name: "Inventory Report", icon: Package, desc: "Stock levels, turnover rate, reorder analysis" },
-    { name: "Employee Report", icon: UserCheck, desc: "Attendance, performance, payroll summary" },
-    { name: "Sales Report", icon: TrendingUp, desc: "Sales by channel, period, product, region" },
-    { name: "AI Insights Report", icon: Bot, desc: "AI-generated business health summary" },
+    { id: "financial", name: "Revenue Report", icon: DollarSign, desc: "Monthly P&L, revenue breakdown, trend analysis" },
+    { id: "customers", name: "Customer Report", icon: Users, desc: "Customer growth, churn, LTV, segmentation" },
+    { id: "inventory", name: "Inventory Report", icon: Package, desc: "Stock levels, turnover rate, reorder analysis" },
+    { id: "employees", name: "Employee Report", icon: UserCheck, desc: "Attendance, performance, payroll summary" },
+    { id: "sales", name: "Sales Report", icon: TrendingUp, desc: "Sales by channel, period, product, region" },
+    { id: "insights", name: "AI Insights Report", icon: Bot, desc: "AI-generated business health summary" },
   ];
 
+  const [activeReport, setActiveReport] = useState<string>("financial");
+  const [reportDataState, setReportDataState] = useState<ReportData | null>(null);
+  const [reportLoading, setReportLoading] = useState<boolean>(true);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [startDate, setStartDate] = useState<string>("");
+  const [endDate, setEndDate] = useState<string>("");
+  const [refreshTick, setRefreshTick] = useState<number>(0);
+
+  const activeTemplate = templates.find(t => t.id === activeReport) || templates[0];
+
   useEffect(() => {
-    api.getReport(activeReport)
-      .then(data => setReportDataState(data))
-      .catch(() => { });
-  }, [activeReport]);
+    let cancelled = false;
+    setReportLoading(true);
+    setReportError(null);
+    api.getReport(activeReport, {
+      startDate: startDate || undefined,
+      endDate: endDate || undefined,
+    })
+      .then(data => {
+        if (!cancelled) {
+          setReportDataState(data);
+          setReportError(null);
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setReportDataState(null);
+          setReportError(err?.message || "Failed to load report data.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReportLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [activeReport, startDate, endDate, refreshTick]);
 
   const [reportHistory, setReportHistory] = useState<Array<{ name: string; date: string; by: string; type: string; key: string }>>([]);
 
   const authorName = user?.name || "Operations Team";
 
   function handleCSV() {
-    if (!reportDataState) return;
-    downloadCSV(activeReport.replace(/\s+/g, "_") + ".csv", reportDataState.headers, reportDataState.rows);
+    if (!reportDataState || reportError || reportLoading) return;
+    downloadCSV(activeTemplate.name.replace(/\s+/g, "_") + ".csv", reportDataState.headers, reportDataState.rows);
     const dateStr = new Date().toLocaleDateString("en-IN", { month: "short", day: "2-digit", year: "numeric" });
     setReportHistory(prev => [
-      { name: `${activeReport} (Excel)`, date: dateStr, by: authorName, type: activeReport.split(" ")[0], key: activeReport },
+      { name: `${activeTemplate.name} (CSV)`, date: dateStr, by: authorName, type: activeTemplate.name.split(" ")[0], key: activeTemplate.id },
       ...prev
     ]);
   }
 
   function handlePDF() {
-    if (!reportDataState) return;
-    downloadPDF(activeReport, reportDataState.summary, user?.company);
+    if (!reportDataState || reportError || reportLoading) return;
+    downloadPDF(activeTemplate.name, reportDataState.summary, user?.company);
     const dateStr = new Date().toLocaleDateString("en-IN", { month: "short", day: "2-digit", year: "numeric" });
     setReportHistory(prev => [
-      { name: `${activeReport} (PDF)`, date: dateStr, by: authorName, type: activeReport.split(" ")[0], key: activeReport },
+      { name: `${activeTemplate.name} (HTML Summary)`, date: dateStr, by: authorName, type: activeTemplate.name.split(" ")[0], key: activeTemplate.id },
       ...prev
     ]);
   }
@@ -5276,13 +5370,13 @@ function ReportsPage({ user }: { user?: UserSession | null }) {
         <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
           <h2 className="text-sm font-semibold text-slate-800 mb-4">Report Templates</h2>
           <div className="space-y-2">
-            {templates.map(({ name, icon: Icon, desc }) => (
-              <button key={name} onClick={() => setActiveReport(name)} className={`w-full flex items-center gap-3 p-3 rounded-xl text-left transition-colors ${activeReport === name ? "bg-indigo-50 border border-indigo-100" : "hover:bg-slate-50"}`}>
-                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${activeReport === name ? "bg-indigo-100" : "bg-slate-100"}`}>
-                  <Icon size={14} className={activeReport === name ? "text-indigo-600" : "text-slate-400"} />
+            {templates.map(({ id, name, icon: Icon, desc }) => (
+              <button key={id} onClick={() => setActiveReport(id)} className={`w-full flex items-center gap-3 p-3 rounded-xl text-left transition-colors ${activeReport === id ? "bg-indigo-50 border border-indigo-100" : "hover:bg-slate-50"}`}>
+                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${activeReport === id ? "bg-indigo-100" : "bg-slate-100"}`}>
+                  <Icon size={14} className={activeReport === id ? "text-indigo-600" : "text-slate-400"} />
                 </div>
                 <div className="min-w-0">
-                  <p className={`text-xs font-semibold ${activeReport === name ? "text-indigo-700" : "text-slate-700"}`}>{name}</p>
+                  <p className={`text-xs font-semibold ${activeReport === id ? "text-indigo-700" : "text-slate-700"}`}>{name}</p>
                   <p className="text-xs text-slate-400 truncate">{desc}</p>
                 </div>
               </button>
@@ -5290,53 +5384,98 @@ function ReportsPage({ user }: { user?: UserSession | null }) {
           </div>
         </div>
         <div className="col-span-2 bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
-          <div className="flex items-center justify-between mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <div>
-              <h2 className="text-sm font-semibold text-slate-800">{activeReport}</h2>
+              <h2 className="text-sm font-semibold text-slate-800">{activeTemplate.name}</h2>
               <p className="text-xs text-slate-400 mt-0.5">Live Backend Generated Report</p>
             </div>
-            <div className="flex items-center gap-2">
-              <button onClick={() => alert(`Report schedule set for ${activeReport}`)} className="flex items-center gap-1.5 text-xs px-3 py-2 border border-slate-200 rounded-xl text-slate-600 hover:bg-slate-50"><Calendar size={12} />Schedule</button>
-              <button onClick={handlePDF} className="flex items-center gap-1.5 text-xs px-3 py-2 bg-slate-100 rounded-xl text-slate-700 hover:bg-slate-200"><Download size={12} />PDF</button>
-              <button onClick={handleCSV} className="flex items-center gap-1.5 text-xs px-3 py-2 bg-emerald-50 rounded-xl text-emerald-700 hover:bg-emerald-100"><Download size={12} />Excel</button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="date"
+                  aria-label="Report start date"
+                  value={startDate}
+                  onChange={e => setStartDate(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-200 rounded-xl text-xs text-slate-600 bg-white"
+                />
+                <span className="text-slate-400">to</span>
+                <input
+                  type="date"
+                  aria-label="Report end date"
+                  value={endDate}
+                  onChange={e => setEndDate(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-200 rounded-xl text-xs text-slate-600 bg-white"
+                />
+                {(startDate || endDate) && (
+                  <button
+                    type="button"
+                    onClick={() => { setStartDate(""); setEndDate(""); }}
+                    className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-700"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <button onClick={() => setRefreshTick(t => t + 1)} className="flex items-center gap-1.5 text-xs px-3 py-2 border border-slate-200 rounded-xl text-slate-600 hover:bg-slate-50"><RefreshCw size={12} />Refresh</button>
+              <button onClick={handlePDF} disabled={reportLoading || !!reportError || !reportDataState} className="flex items-center gap-1.5 text-xs px-3 py-2 bg-slate-100 rounded-xl text-slate-700 hover:bg-slate-200 disabled:opacity-40"><Download size={12} />HTML Summary</button>
+              <button onClick={handleCSV} disabled={reportLoading || !!reportError || !reportDataState} className="flex items-center gap-1.5 text-xs px-3 py-2 bg-emerald-50 rounded-xl text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"><Download size={12} />Excel</button>
             </div>
           </div>
-          {/* AI Summary */}
-          <div className="bg-gradient-to-br from-indigo-50 to-violet-50 rounded-xl p-4 border border-indigo-100 mb-5">
-            <div className="flex items-center gap-2 mb-2">
-              <Sparkles size={14} className="text-indigo-600" />
-              <span className="text-xs font-semibold text-indigo-700">AI-Generated Summary</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {(reportDataState?.summary || []).map(({ label, value }) => (
-                <div key={label} className="flex items-center justify-between bg-white/60 rounded-lg px-3 py-2">
-                  <span className="text-xs text-slate-500">{label}</span>
-                  <span className="text-xs font-semibold text-slate-800">{value}</span>
+
+          <ErrorBanner message={reportError} onRetry={() => setRefreshTick(t => t + 1)} />
+
+          {reportLoading ? (
+            <SkeletonTable rows={5} />
+          ) : !reportError && reportDataState ? (
+            <>
+              {/* AI Summary */}
+              <div className="bg-gradient-to-br from-indigo-50 to-violet-50 rounded-xl p-4 border border-indigo-100 mb-5">
+                <div className="flex items-center gap-2 mb-2">
+                  <Sparkles size={14} className="text-indigo-600" />
+                  <span className="text-xs font-semibold text-indigo-700">AI-Generated Summary</span>
                 </div>
-              ))}
-            </div>
-          </div>
-          {/* Data Table */}
-          <div className="overflow-x-auto rounded-xl border border-slate-100">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="bg-slate-50">
-                  {(reportDataState?.headers || []).map(h => (
-                    <th key={h} className="px-3 py-2.5 text-left font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap">{h}</th>
+                <div className="grid grid-cols-2 gap-2">
+                  {(reportDataState.summary || []).map(({ label, value }) => (
+                    <div key={label} className="flex items-center justify-between bg-white/60 rounded-lg px-3 py-2">
+                      <span className="text-xs text-slate-500">{label}</span>
+                      <span className="text-xs font-semibold text-slate-800">{value}</span>
+                    </div>
                   ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-50">
-                {(reportDataState?.rows || []).map((row, i) => (
-                  <tr key={i} className="hover:bg-slate-50">
-                    {row.map((cell, j) => (
-                      <td key={j} className="px-3 py-2.5 text-slate-700 whitespace-nowrap">{cell}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </div>
+              </div>
+              {/* Data Table */}
+              <div className="overflow-x-auto rounded-xl border border-slate-100">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-slate-50">
+                      {(reportDataState.headers || []).map(h => (
+                        <th key={h} className="px-3 py-2.5 text-left font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap">{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {reportDataState.rows && reportDataState.rows.length > 0 ? (
+                      reportDataState.rows.map((row, i) => (
+                        <tr key={i} className="hover:bg-slate-50">
+                          {row.map((cell, j) => (
+                            <td key={j} className="px-3 py-2.5 text-slate-700 whitespace-nowrap">{cell}</td>
+                          ))}
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={Math.max(1, reportDataState.headers?.length || 1)} className="py-10 text-center text-slate-400">
+                          <BarChart3 size={22} className="mx-auto mb-2 text-slate-300" />
+                          <p className="text-xs font-medium text-slate-600">No records found for {activeTemplate.name}</p>
+                          <p className="text-[11px] text-slate-400 mt-0.5">Add business data or adjust the date filter above.</p>
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : null}
         </div>
       </div>
       <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
@@ -5352,8 +5491,8 @@ function ReportsPage({ user }: { user?: UserSession | null }) {
             </thead>
             <tbody className="divide-y divide-slate-50">
               {reportHistory.length > 0 ? (
-                reportHistory.map(r => (
-                  <tr key={r.name} className="hover:bg-slate-50">
+                reportHistory.map((r, idx) => (
+                  <tr key={`${r.name}-${idx}`} className="hover:bg-slate-50">
                     <td className="px-4 py-3 text-sm font-medium text-slate-800">{r.name}</td>
                     <td className="px-4 py-3 text-sm text-slate-500">{r.date}</td>
                     <td className="px-4 py-3 text-sm text-slate-600">{r.by}</td>
@@ -5371,7 +5510,7 @@ function ReportsPage({ user }: { user?: UserSession | null }) {
                   <td colSpan={5} className="py-8 text-center text-slate-400">
                     <BarChart3 size={24} className="mx-auto mb-2 text-slate-300" />
                     <p className="text-xs font-medium text-slate-600">No reports generated yet</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">Click 'PDF' or 'Excel' on any template above to export live records.</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">Click 'HTML Summary' or 'Excel' on any template above to export live records.</p>
                   </td>
                 </tr>
               )}
@@ -5481,6 +5620,8 @@ function ProfitAnalyzerPage({ user }: { user?: UserSession | null }) {
   function handleExportPDF() {
     const date = new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "long", year: "numeric" });
     const compName = user?.company || "AI Business Operations Copilot";
+    const safeComp = escapeHtml(compName);
+    const safeDate = escapeHtml(date);
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Profit Analyzer Report</title>
     <style>body{font-family:Arial,sans-serif;margin:40px;color:#1e293b}h1{color:#4f46e5;font-size:22px}
     .meta{color:#64748b;font-size:13px;margin-bottom:24px}.kpi{display:flex;gap:20px;margin-bottom:28px}
@@ -5492,15 +5633,15 @@ function ProfitAnalyzerPage({ user }: { user?: UserSession | null }) {
     td{padding:9px 12px;border-bottom:1px solid #f1f5f9}
     .footer{margin-top:32px;font-size:11px;color:#94a3b8;text-align:center}</style></head>
     <body><h1>Profit Analyzer Report</h1>
-    <p class="meta">${compName} &nbsp;|&nbsp; Generated: ${date}</p>
+    <p class="meta">${safeComp} &nbsp;|&nbsp; Generated: ${safeDate}</p>
     <div class="kpi">
-      <div class="kpi-card"><h3>Total Revenue</h3><p>${fmt(totalRevenue)}</p></div>
-      <div class="kpi-card"><h3>Total Cost</h3><p>${fmt(totalCost)}</p></div>
-      <div class="kpi-card"><h3>Total Profit</h3><p>${fmt(totalProfit)}</p></div>
-      <div class="kpi-card"><h3>Profit Margin</h3><p>${avgMargin}%</p></div>
+      <div class="kpi-card"><h3>Total Revenue</h3><p>${escapeHtml(fmt(totalRevenue))}</p></div>
+      <div class="kpi-card"><h3>Total Cost</h3><p>${escapeHtml(fmt(totalCost))}</p></div>
+      <div class="kpi-card"><h3>Total Profit</h3><p>${escapeHtml(fmt(totalProfit))}</p></div>
+      <div class="kpi-card"><h3>Profit Margin</h3><p>${escapeHtml(avgMargin)}%</p></div>
     </div>
     <table><thead><tr><th>Product</th><th>Category</th><th>Buy</th><th>Sell</th><th>Qty</th><th>Revenue</th><th>Cost</th><th>Profit</th><th>Margin</th><th>Status</th></tr></thead>
-    <tbody>${filtered.map(r => `<tr><td>${r.name}</td><td>${r.category}</td><td>₹${r.buy.toLocaleString("en-IN")}</td><td>₹${r.sell.toLocaleString("en-IN")}</td><td>${r.qty.toLocaleString("en-IN")}</td><td>${fmt(r.revenue)}</td><td>${fmt(r.totalCost)}</td><td>${fmt(r.profit)}</td><td>${r.margin}%</td><td>${r.status.label}</td></tr>`).join("")}
+    <tbody>${filtered.map(r => `<tr><td>${escapeHtml(r.name)}</td><td>${escapeHtml(r.category)}</td><td>₹${escapeHtml(r.buy.toLocaleString("en-IN"))}</td><td>₹${escapeHtml(r.sell.toLocaleString("en-IN"))}</td><td>${escapeHtml(r.qty.toLocaleString("en-IN"))}</td><td>${escapeHtml(fmt(r.revenue))}</td><td>${escapeHtml(fmt(r.totalCost))}</td><td>${escapeHtml(fmt(r.profit))}</td><td>${escapeHtml(r.margin)}%</td><td>${escapeHtml(r.status.label)}</td></tr>`).join("")}
     </tbody></table>
     <p class="footer">AI Business Operations Copilot — Confidential</p></body></html>`;
     const blob = new Blob([html], { type: "text/html" });
@@ -6082,9 +6223,9 @@ function ProfilePage({ setPage, user }: { setPage: (p: Page) => void; user: User
             <h3 className="text-sm font-semibold text-slate-800 mb-4">Security</h3>
             <div className="space-y-3">
               {[
-                { label: "2FA Enabled", status: true, icon: Shield },
-                { label: "Password updated", status: true, icon: Lock },
-                { label: "Active devices", value: "2", icon: Cpu },
+                { label: "HttpOnly Session Cookie", status: true, icon: Shield },
+                { label: "CSRF Token Binding", status: true, icon: Lock },
+                { label: "Workspace Scope", value: user?.id ? `Tenant #${user.id}` : "Private", icon: Cpu },
               ].map(({ label, status, value, icon: Icon }) => (
                 <div key={label} className="flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
@@ -6108,27 +6249,32 @@ function ProfilePage({ setPage, user }: { setPage: (p: Page) => void; user: User
 
 function PricingPage() {
   const [annual, setAnnual] = useState(true);
+  const [empCount, setEmpCount] = useState<number>(0);
+
+  useEffect(() => {
+    api.getEmployees().then(list => setEmpCount(list.length)).catch(() => { });
+  }, []);
 
   return (
     <div className="max-w-5xl space-y-6">
       <div className="bg-gradient-to-r from-indigo-500 to-violet-600 rounded-2xl p-6 text-white">
         <div className="flex items-start justify-between">
           <div>
-            <Badge label="Current Plan" variant="default" />
-            <h2 className="text-2xl font-bold mt-2">Pro Plan</h2>
-            <p className="text-indigo-200 text-sm mt-1">Billed annually · Next renewal: Aug 1, 2026</p>
+            <Badge label="Workspace Plan" variant="default" />
+            <h2 className="text-2xl font-bold mt-2">Standard Operations Tier</h2>
+            <p className="text-indigo-200 text-sm mt-1">Plan pricing catalog · Live tenant usage tracked below</p>
           </div>
           <div className="text-right">
             <p className="text-3xl font-extrabold">$99<span className="text-lg font-normal opacity-80">/mo</span></p>
-            <p className="text-indigo-200 text-xs mt-1">$1,188/yr</p>
+            <p className="text-indigo-200 text-xs mt-1">$1,188/yr reference tier</p>
           </div>
         </div>
         <div className="grid grid-cols-4 gap-4 mt-6">
           {[
-            { label: "AI Queries Used", value: "1,842 / ∞" },
-            { label: "Team Members", value: "6 / 15" },
-            { label: "Storage Used", value: "4.2 / 50 GB" },
-            { label: "API Calls", value: "28.4K / 100K" },
+            { label: "AI Copilot", value: "Active" },
+            { label: "Team Members", value: `${empCount}` },
+            { label: "Tenant Isolation", value: "Enforced" },
+            { label: "Session Policy", value: "Server-Verified" },
           ].map(({ label, value }) => (
             <div key={label} className="bg-white/10 rounded-xl p-3">
               <p className="text-xs text-indigo-200">{label}</p>

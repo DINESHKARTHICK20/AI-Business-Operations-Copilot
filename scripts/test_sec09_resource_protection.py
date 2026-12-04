@@ -58,6 +58,7 @@ from backend.rate_limiter import (
 )
 from backend.ai_backend import app, hash_password
 from fastapi.testclient import TestClient
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("sec09_test")
@@ -82,6 +83,7 @@ def cleanup_test_artifacts():
 
 
 cleanup_test_artifacts()
+pre_baseline = capture_db_baseline(engine)
 client = TestClient(app)
 
 # Helper to register and login a test user
@@ -600,20 +602,22 @@ passed_tests += 1
 print("\n--- Test 18: Existing business data integrity ---")
 cleanup_test_artifacts()
 
-with engine.connect() as conn:
-    users_cnt = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
-    cust_cnt = conn.execute(text("SELECT COUNT(*) FROM customers")).scalar()
-    prod_cnt = conn.execute(text("SELECT COUNT(*) FROM products")).scalar()
-    inv_cnt = conn.execute(text("SELECT COUNT(*) FROM invoices")).scalar()
-    inv_sum = float(conn.execute(text("SELECT COALESCE(SUM(amount_num), 0) FROM invoices")).scalar() or 0.0)
+post_baseline = capture_db_baseline(engine)
+parity_ok, parity_diff = compare_db_baselines(
+    pre_baseline,
+    post_baseline,
+    ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+)
+users_cnt = post_baseline["counts"].get("users", 0)
+cust_cnt = post_baseline["counts"].get("customers", 0)
+prod_cnt = post_baseline["counts"].get("products", 0)
+inv_cnt = post_baseline["counts"].get("invoices", 0)
+inv_sum = float(post_baseline["financial"].get("sum_amount_num", "0.00"))
 
 print(f"   Database Counts: Users={users_cnt}, Customers={cust_cnt}, Products={prod_cnt}, Invoices={inv_cnt}, InvoiceSum=₹{inv_sum:,.2f}")
-assert users_cnt == 81, f"Expected 81 users, got {users_cnt}"
-assert cust_cnt == 31, f"Expected 31 customers, got {cust_cnt}"
-assert prod_cnt == 24, f"Expected 24 products, got {prod_cnt}"
-assert inv_cnt == 49, f"Expected 49 invoices, got {inv_cnt}"
-assert inv_sum == 14245982.0, f"Expected 14,245,982.0 invoice sum, got {inv_sum}"
-print("PASS: All 545 migrated business records and financial totals intact with zero contamination.")
+assert parity_ok, f"Post-test dynamic DB baseline drift detected: {parity_diff}"
+assert post_baseline["integrity"]["orphan_invoice_items"] == 0
+print("PASS: All existing business records and financial totals match pre-test dynamic baseline with zero contamination.")
 passed_tests += 1
 
 

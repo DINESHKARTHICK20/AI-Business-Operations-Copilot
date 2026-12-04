@@ -11,7 +11,10 @@
     "dev:frontend": "vite",
     "dev:all": "concurrently \"npm run dev\" \"npm run server\"",
     "server": "python main.py",
-    "dev:backend": "python main.py"
+    "dev:backend": "python main.py",
+    "test:e2e": "playwright test",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:smoke": "playwright test tests/e2e/smoke.spec.ts"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",

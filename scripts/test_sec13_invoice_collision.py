@@ -24,7 +24,7 @@ Covers all 20 mandatory verification scenarios:
 17. Existing invoice editing (PUT / PATCH) & permitted deletion without number reuse
 18. Actual PDF generation and download (PyMuPDF binary & invoice_number content)
 19. Genuine frontend browser invoice creation workflow via CDP (http://localhost:5173/)
-20. Before-and-after financial data integrity (545 records, ₹14,245,982.00 sum)
+20. Before-and-after financial data integrity (dynamic pre/post baseline parity)
 """
 
 import os
@@ -232,12 +232,14 @@ class SEC13VerificationSuite:
         import pymupdf
         from backend.database import mysql_engine
         from sqlalchemy import text
+        from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
         print("=" * 74)
         print(" SEC-13 INVOICE ID COLLISION PROTECTION & TENANT-SAFE NUMBERING")
         print("=" * 74)
 
         baseline_before = self._snapshot_baseline()
+        pre_db_baseline = capture_db_baseline(mysql_engine)
         print(f"Baseline BEFORE: invoices={baseline_before['invoices']}, items={baseline_before['invoice_items']}, sum(amount_num)=₹{baseline_before['sum_amount_num']:,.2f}")
 
         try:
@@ -681,27 +683,26 @@ class SEC13VerificationSuite:
         # TEST-20: Before-and-After Financial Data Integrity
         # ---------------------------------------------------------
         baseline_after = self._snapshot_baseline()
+        post_db_baseline = capture_db_baseline(mysql_engine)
+        db_parity_ok, db_diff = compare_db_baselines(
+            pre_db_baseline,
+            post_db_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+        )
         ok_20 = (
-            baseline_after["users"] == 81
-            and baseline_after["customers"] == 31
-            and baseline_after["products"] == 24
-            and baseline_after["invoices"] == 49
-            and baseline_after["invoice_items"] == 30
-            and baseline_after["employees"] == 18
-            and baseline_after["legacy_orphans"] == 8
+            db_parity_ok
             and baseline_after["orphan_items"] == 0
-            and baseline_after["sum_amount_num"] == Decimal("14245982.00")
-            and baseline_after["paid_revenue"] == Decimal("4091666.00")
-            and baseline_after["sum_total"] == Decimal("13531382.00")
-            and baseline_after["historical_ids"] == baseline_before["historical_ids"]
+            and baseline_after == baseline_before
         )
         self.record_test(
             "TEST-20",
             "Before-and-After Business & Financial Integrity (Zero Drift/Contamination)",
             ok_20,
-            f"Users={baseline_after['users']}/81, Cust={baseline_after['customers']}/31, Prod={baseline_after['products']}/24, "
-            f"Inv={baseline_after['invoices']}/49, Items={baseline_after['invoice_items']}/30, Emp={baseline_after['employees']}/18, "
-            f"Arch={baseline_after['legacy_orphans']}/8, SUM(amount_num)=₹{baseline_after['sum_amount_num']:,.2f}, Paid=₹{baseline_after['paid_revenue']:,.2f}"
+            f"Users={baseline_after['users']}/{baseline_before['users']}, Cust={baseline_after['customers']}/{baseline_before['customers']}, "
+            f"Prod={baseline_after['products']}/{baseline_before['products']}, Inv={baseline_after['invoices']}/{baseline_before['invoices']}, "
+            f"Items={baseline_after['invoice_items']}/{baseline_before['invoice_items']}, Emp={baseline_after['employees']}/{baseline_before['employees']}, "
+            f"Arch={baseline_after['legacy_orphans']}/{baseline_before['legacy_orphans']}, "
+            f"SUM(amount_num)=₹{baseline_after['sum_amount_num']:,.2f}, Paid=₹{baseline_after['paid_revenue']:,.2f}, Diff={db_diff}"
         )
 
         passed = sum(1 for t in self.test_records if t["passed"])

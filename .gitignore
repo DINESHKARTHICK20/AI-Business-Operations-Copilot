@@ -156,3 +156,7 @@ $RECYCLE.BIN/
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+tests/**/.auth/
+playwright-auth*.json
+*.storageState.json
+*.har
