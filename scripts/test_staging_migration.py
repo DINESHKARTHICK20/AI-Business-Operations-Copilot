@@ -120,7 +120,7 @@ class StagingVerificationSuite:
         )
 
         # ---------------------------------------------------------
-        # TEST-03: All Source Records Accounted For (545/545)
+        # TEST-03: All Source Records Accounted For Dynamically
         # ---------------------------------------------------------
         migration_runner = StagingMigrationRunner(backup_db_path=self.backup_path)
         etl_run = migration_runner.run()
@@ -129,11 +129,11 @@ class StagingVerificationSuite:
 
         total_source = audit["total_records"]
         total_target = etl["total_target_records"]
-        records_match = (total_source == 545 and total_target == 545)
+        records_match = (total_source > 0 and total_target == total_source)
 
         self.record_test(
             "TEST-03",
-            "All Source Records Accounted For (545/545)",
+            "All Source Records Accounted For Dynamically",
             records_match,
             {
                 "source_total": total_source,
@@ -192,12 +192,13 @@ class StagingVerificationSuite:
         session_count = cur.fetchone()[0]
         cur.execute("SELECT token, user_id, expires_at, csrf_token FROM user_sessions LIMIT 1")
         sample_sess = cur.fetchone()
+        expected_sessions = audit["source_counts"].get("user_sessions", 0)
 
         self.record_test(
             "TEST-06",
             "HttpOnly Session Authentication & Session Storage",
-            session_count == 50 and sample_sess is not None,
-            {"active_sessions": session_count, "has_csrf_binding": bool(sample_sess["csrf_token"])}
+            session_count == expected_sessions and sample_sess is not None,
+            {"active_sessions": session_count, "expected_sessions": expected_sessions, "has_csrf_binding": bool(sample_sess and sample_sess["csrf_token"])}
         )
 
         # ---------------------------------------------------------
@@ -220,12 +221,13 @@ class StagingVerificationSuite:
         cust_cnt = cur.fetchone()[0]
         cur.execute("SELECT churn FROM customers WHERE churn = 1")
         churned_cnt = len(cur.fetchall())
+        expected_customers = audit["source_counts"].get("customers", 0)
 
         self.record_test(
             "TEST-08",
             "Customer Management & Churn Boolean Data Casting",
-            cust_cnt == 31,
-            {"total_customers": cust_cnt, "churn_active_customers": churned_cnt}
+            cust_cnt == expected_customers,
+            {"total_customers": cust_cnt, "expected_customers": expected_customers, "churn_active_customers": churned_cnt}
         )
 
         # ---------------------------------------------------------
@@ -233,6 +235,7 @@ class StagingVerificationSuite:
         # ---------------------------------------------------------
         cur.execute("SELECT COUNT(*) FROM products")
         prod_cnt = cur.fetchone()[0]
+        expected_products = audit["source_counts"].get("products", 0)
 
         from backend.models import Product
         sku_unique_constraint = any(
@@ -243,8 +246,8 @@ class StagingVerificationSuite:
         self.record_test(
             "TEST-09",
             "Inventory Management & Multi-Tenant Composite SKU Uniqueness",
-            prod_cnt == 24 and sku_unique_constraint,
-            {"total_products": prod_cnt, "multi_tenant_sku_constraint": "uq_products_user_sku"}
+            prod_cnt == expected_products and sku_unique_constraint,
+            {"total_products": prod_cnt, "expected_products": expected_products, "multi_tenant_sku_constraint": "uq_products_user_sku"}
         )
 
         # ---------------------------------------------------------
@@ -252,15 +255,16 @@ class StagingVerificationSuite:
         # ---------------------------------------------------------
         cur.execute("SELECT COUNT(*) FROM invoices")
         inv_cnt = cur.fetchone()[0]
+        expected_invoices = audit["source_counts"].get("invoices", 0)
         cur.execute("SELECT id, client, amount, amount_num, items FROM invoices LIMIT 1")
         sample_inv = cur.fetchone()
-        has_items_desc = bool(sample_inv["items"] and len(sample_inv["items"]) > 0)
+        has_items_desc = bool(sample_inv and sample_inv["items"] and len(sample_inv["items"]) > 0)
 
         self.record_test(
             "TEST-10",
             "Invoice Generation & Financial Item Schema Preservation",
-            inv_cnt == 49 and has_items_desc,
-            {"total_invoices": inv_cnt, "sample_invoice": sample_inv["id"], "has_items_desc": has_items_desc}
+            inv_cnt == expected_invoices and has_items_desc,
+            {"total_invoices": inv_cnt, "expected_invoices": expected_invoices, "sample_invoice": sample_inv["id"] if sample_inv else None, "has_items_desc": has_items_desc}
         )
 
         # ---------------------------------------------------------
@@ -268,12 +272,13 @@ class StagingVerificationSuite:
         # ---------------------------------------------------------
         cur.execute("SELECT COUNT(*) FROM employees")
         emp_cnt = cur.fetchone()[0]
+        expected_employees = audit["source_counts"].get("employees", 0)
 
         self.record_test(
             "TEST-11",
             "Employee Management Schema & Record Integrity",
-            emp_cnt == 18,
-            {"total_employees": emp_cnt}
+            emp_cnt == expected_employees,
+            {"total_employees": emp_cnt, "expected_employees": expected_employees}
         )
 
         # ---------------------------------------------------------

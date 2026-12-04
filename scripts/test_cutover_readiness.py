@@ -18,6 +18,7 @@ os.environ["USE_MYSQL"] = "true"
 from backend.database import mysql_engine, text, get_db
 from backend.ai_backend import app
 from starlette.testclient import TestClient
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 
 class TestCutoverReadiness(unittest.TestCase):
@@ -29,6 +30,7 @@ class TestCutoverReadiness(unittest.TestCase):
         cls.created_customer_ids = []
         cls.created_product_ids = []
         cls.created_invoice_ids = []
+        cls.pre_baseline = capture_db_baseline(cls.engine)
 
     @classmethod
     def tearDownClass(cls):
@@ -242,20 +244,15 @@ class TestCutoverReadiness(unittest.TestCase):
     def test_06_post_test_cleanliness_and_data_preservation(self):
         """Verify no test or sample dummy data was permanently left in MySQL staging."""
         type(self).tearDownClass()
-        with self.engine.connect() as conn:
-            users_cnt = conn.execute(text("SELECT COUNT(*) FROM users;")).scalar()
-            cust_cnt = conn.execute(text("SELECT COUNT(*) FROM customers;")).scalar()
-            prod_cnt = conn.execute(text("SELECT COUNT(*) FROM products;")).scalar()
-            inv_cnt = conn.execute(text("SELECT COUNT(*) FROM invoices;")).scalar()
-            inv_amt = conn.execute(text("SELECT SUM(amount_num) FROM invoices;")).scalar()
-            archive_cnt = conn.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive;")).scalar()
-
-        self.assertEqual(users_cnt, 81)
-        self.assertEqual(cust_cnt, 31)
-        self.assertEqual(prod_cnt, 24)
-        self.assertEqual(inv_cnt, 49)
-        self.assertEqual(Decimal(str(inv_amt)), Decimal("14245982.00"))
-        self.assertEqual(archive_cnt, 8)
+        post_baseline = capture_db_baseline(self.engine)
+        parity_ok, parity_diff = compare_db_baselines(
+            self.pre_baseline,
+            post_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+        )
+        self.assertTrue(parity_ok, f"Post-test dynamic DB baseline drift detected: {parity_diff}")
+        self.assertEqual(post_baseline["integrity"]["orphan_invoice_items"], 0)
+        self.assertEqual(post_baseline["integrity"]["duplicate_emails"], 0)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ from backend.security_config import (
     get_configured_admin_api_key,
 )
 from backend.rate_limiter import login_limiter, hash_identifier, session_cleanup_limiter
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 from backend.ai_backend import (
     app,
     SECRET_KEY,
@@ -51,8 +52,8 @@ class SEC14VerificationSuite:
         self.disposable_user_ids: List[int] = []
         self.disposable_tokens: List[str] = []
         self.disposable_emails: List[str] = []
-        with engine.connect() as conn:
-            self.baseline_act = conn.execute(text("SELECT COUNT(*) FROM business_activities")).scalar()
+        self.pre_baseline = capture_db_baseline(engine)
+        self.baseline_act = self.pre_baseline["counts"].get("business_activities", 0)
 
     def record(self, test_id: str, title: str, passed: bool, details: str):
         self.results[test_id] = {"title": title, "status": "PASS" if passed else "FAIL", "details": details}
@@ -499,29 +500,29 @@ class SEC14VerificationSuite:
             self.cleanup()
 
         # TEST-20: Existing business data integrity after cleanup
-        with engine.connect() as conn:
-            u = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
-            cu = conn.execute(text("SELECT COUNT(*) FROM customers")).scalar()
-            p = conn.execute(text("SELECT COUNT(*) FROM products")).scalar()
-            i = conn.execute(text("SELECT COUNT(*) FROM invoices")).scalar()
-            it = conn.execute(text("SELECT COUNT(*) FROM invoice_items")).scalar()
-            emp = conn.execute(text("SELECT COUNT(*) FROM employees")).scalar()
-            arch = conn.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive")).scalar()
-            act = conn.execute(text("SELECT COUNT(*) FROM business_activities")).scalar()
-            inv_sum = Decimal(str(conn.execute(text("SELECT COALESCE(SUM(amount_num), 0) FROM invoices")).scalar()))
-            paid_sum = Decimal(str(conn.execute(text("SELECT COALESCE(SUM(amount_num), 0) FROM invoices WHERE LOWER(status)='paid'")).scalar()))
-
-        intact = (
-            u == 81 and cu == 31 and p == 24 and i == 49 and it == 30
-            and emp == 18 and arch == 8 and act == 186 and act == self.baseline_act
-            and inv_sum == Decimal("14245982.00")
-            and paid_sum == Decimal("4091666.00")
+        post_baseline = capture_db_baseline(engine)
+        intact, parity_diff = compare_db_baselines(
+            self.pre_baseline,
+            post_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
         )
+        c_pre = self.pre_baseline["counts"]
+        c_post = post_baseline["counts"]
+        inv_sum = Decimal(post_baseline["financial"]["sum_amount_num"])
+        paid_sum = Decimal(post_baseline["financial"]["paid_revenue"])
+
         self.record(
             "TEST-20",
             "Existing Business & Financial Data Integrity Intact (Zero Drift)",
             intact,
-            f"Users={u}/81, Cust={cu}/31, Prod={p}/24, Inv={i}/49, Items={it}/30, Emp={emp}/18, Arch={arch}/8, Act={act}/186(drift={act - self.baseline_act}), Sum=₹{inv_sum:,.2f}, Paid=₹{paid_sum:,.2f}",
+            (
+                f"Users={c_post.get('users')}/{c_pre.get('users')}, Cust={c_post.get('customers')}/{c_pre.get('customers')}, "
+                f"Prod={c_post.get('products')}/{c_pre.get('products')}, Inv={c_post.get('invoices')}/{c_pre.get('invoices')}, "
+                f"Items={c_post.get('invoice_items')}/{c_pre.get('invoice_items')}, Emp={c_post.get('employees')}/{c_pre.get('employees')}, "
+                f"Arch={c_post.get('legacy_orphans_archive')}/{c_pre.get('legacy_orphans_archive')}, "
+                f"Act={c_post.get('business_activities')}/{c_pre.get('business_activities')}(drift={c_post.get('business_activities', 0) - self.baseline_act}), "
+                f"Sum=₹{inv_sum:,.2f}, Paid=₹{paid_sum:,.2f}, Diff={parity_diff}"
+            ),
         )
 
         passed = sum(1 for r in self.results.values() if r["status"] == "PASS")

@@ -24,7 +24,7 @@ Covers all 20 mandatory security test scenarios:
 17. Automatic browser logout works
 18. Multi-tab logout synchronization works
 19. CSRF and cookie security remain functional
-20. Existing business data remains unchanged (545 records, ₹14,245,982.00)
+20. Existing business data remains unchanged (dynamic pre/post baseline parity)
 """
 
 import os
@@ -62,6 +62,7 @@ from backend.ai_backend import (
 )
 from backend.database import engine
 from sqlalchemy import text
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 EDGE_PATHS = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -83,6 +84,7 @@ class SEC11SessionTimeoutTestSuite:
         self.client = TestClient(app)
         self.disposable_tokens: List[str] = []
         self.disposable_user_ids: List[int] = []
+        self.pre_baseline = capture_db_baseline(engine)
 
     def record(self, test_num: int, title: str, passed: bool, details: Dict[str, Any]):
         test_id = f"TEST-{test_num:02d}"
@@ -694,29 +696,22 @@ class SEC11SessionTimeoutTestSuite:
     # -------------------------------------------------------------------------
     def test_20_business_data_integrity(self):
         self.cleanup()
-        with engine.connect() as conn:
-            u = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
-            cu = conn.execute(text("SELECT COUNT(*) FROM customers")).scalar()
-            p = conn.execute(text("SELECT COUNT(*) FROM products")).scalar()
-            i = conn.execute(text("SELECT COUNT(*) FROM invoices")).scalar()
-            a = conn.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive")).scalar()
-            inv_sum = Decimal(str(conn.execute(text("SELECT SUM(amount_num) FROM invoices")).scalar()))
-
-        data_intact = (
-            u == 81
-            and cu == 31
-            and p == 24
-            and i == 49
-            and a == 8
-            and inv_sum == Decimal("14245982.00")
+        post_baseline = capture_db_baseline(engine)
+        data_intact, baseline_diff = compare_db_baselines(
+            self.pre_baseline,
+            post_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
         )
-        self.record(20, "Existing Business Data Remains Intact (545 Migrated Records, ₹14,245,982.00)", data_intact, {
-            "users": u,
-            "customers": cu,
-            "products": p,
-            "invoices": i,
-            "archive": a,
-            "financial_sum": float(inv_sum)
+        inv_sum = Decimal(post_baseline["financial"]["sum_amount_num"])
+
+        self.record(20, "Existing Business Data Remains Intact (Dynamic Pre/Post Baseline Parity)", data_intact, {
+            "users": post_baseline["counts"].get("users"),
+            "customers": post_baseline["counts"].get("customers"),
+            "products": post_baseline["counts"].get("products"),
+            "invoices": post_baseline["counts"].get("invoices"),
+            "archive": post_baseline["counts"].get("legacy_orphans_archive"),
+            "financial_sum": float(inv_sum),
+            "baseline_diff": baseline_diff,
         })
 
     def run_all(self):

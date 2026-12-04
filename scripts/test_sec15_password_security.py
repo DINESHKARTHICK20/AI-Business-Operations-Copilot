@@ -53,6 +53,7 @@ from starlette.testclient import TestClient
 
 from backend.database import Base, SQLITE_PATH, engine, get_db, is_mysql_mode, normalize_database_url
 from backend.models import User
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 from backend.ai_backend import (
     BCRYPT_HASH_RE,
     BCRYPT_SHA256_V1_PREFIX,
@@ -104,6 +105,14 @@ class SEC15PasswordSecuritySuite:
         self.client = TestClient(app, base_url="http://testserver")
         self.results: Dict[str, Dict[str, Any]] = {}
         self.tracked_user_ids: List[int] = []
+        self.ro_mysql_baseline_before = None
+        if READONLY_MYSQL_URL.startswith("mysql"):
+            ro_url = normalize_database_url(READONLY_MYSQL_URL)
+            ro_eng = create_engine(ro_url)
+            try:
+                self.ro_mysql_baseline_before = capture_db_baseline(ro_eng)
+            finally:
+                ro_eng.dispose()
 
     def record(self, test_id: str, title: str, passed: bool, details: str):
         self.results[test_id] = {"title": title, "status": "PASS" if passed else "FAIL", "details": details}
@@ -759,37 +768,33 @@ class SEC15PasswordSecuritySuite:
                     )
                     bad_cnt = len(u_rows) - (valid_bcrypt + valid_pbkdf + valid_v1)
 
-                    cnt_u = len(u_rows)
-                    cnt_c = c.execute(text("SELECT COUNT(*) FROM customers")).scalar()
-                    cnt_p = c.execute(text("SELECT COUNT(*) FROM products")).scalar()
-                    cnt_i = c.execute(text("SELECT COUNT(*) FROM invoices")).scalar()
-                    cnt_it = c.execute(text("SELECT COUNT(*) FROM invoice_items")).scalar()
-                    cnt_e = c.execute(text("SELECT COUNT(*) FROM employees")).scalar()
-                    cnt_arch = c.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive")).scalar()
-                    cnt_act = c.execute(text("SELECT COUNT(*) FROM business_activities")).scalar()
-                    cnt_not = c.execute(text("SELECT COUNT(*) FROM notifications")).scalar()
-                    inv_sum = Decimal(str(c.execute(text("SELECT COALESCE(SUM(amount_num), 0) FROM invoices")).scalar()))
-                    al_rev = c.execute(text("SELECT version_num FROM alembic_version")).scalar()
+                    ro_after = capture_db_baseline(ro_eng)
+                    parity_ok, ro_diff = (
+                        compare_db_baselines(self.ro_mysql_baseline_before, ro_after)
+                        if self.ro_mysql_baseline_before is not None
+                        else (True, {})
+                    )
+                    c_pre = (self.ro_mysql_baseline_before or {}).get("counts", {})
+                    c_post = ro_after["counts"]
+                    inv_sum = Decimal(ro_after["financial"]["sum_amount_num"])
+                    al_rev = ro_after["alembic_revision"]
 
                     readonly_ok = (
                         cur_db == "bizops_staging"
                         and bad_cnt == 0
-                        and cnt_u == 81
-                        and cnt_c == 31
-                        and cnt_p == 24
-                        and cnt_i == 49
-                        and cnt_it == 30
-                        and cnt_e == 18
-                        and cnt_arch == 8
-                        and cnt_act == 186
-                        and cnt_not == 58
-                        and inv_sum == Decimal("14245982.00")
+                        and "password" not in cols_live
+                        and parity_ok
+                        and ro_after["integrity"]["orphan_invoice_items"] == 0
+                        and ro_after["integrity"]["duplicate_emails"] == 0
                     )
                     ro_details = (
                         f"db={cur_db}, alembic={al_rev}, has_pw_col={'password' in cols_live}, "
-                        f"users={cnt_u}/81(bcrypt={valid_bcrypt},pbkdf2={valid_pbkdf},v1={valid_v1},bad={bad_cnt}), "
-                        f"cust={cnt_c}/31, prod={cnt_p}/24, inv={cnt_i}/49, items={cnt_it}/30, emp={cnt_e}/18, "
-                        f"arch={cnt_arch}/8, act={cnt_act}/186, notif={cnt_not}/58, sum=₹{inv_sum:,.2f}"
+                        f"users={c_post.get('users')}/{c_pre.get('users')}(bcrypt={valid_bcrypt},pbkdf2={valid_pbkdf},v1={valid_v1},bad={bad_cnt}), "
+                        f"cust={c_post.get('customers')}/{c_pre.get('customers')}, prod={c_post.get('products')}/{c_pre.get('products')}, "
+                        f"inv={c_post.get('invoices')}/{c_pre.get('invoices')}, items={c_post.get('invoice_items')}/{c_pre.get('invoice_items')}, "
+                        f"emp={c_post.get('employees')}/{c_pre.get('employees')}, arch={c_post.get('legacy_orphans_archive')}/{c_pre.get('legacy_orphans_archive')}, "
+                        f"act={c_post.get('business_activities')}/{c_pre.get('business_activities')}, notif={c_post.get('notifications')}/{c_pre.get('notifications')}, "
+                        f"sum=₹{inv_sum:,.2f}, diff={ro_diff}"
                     )
             finally:
                 ro_eng.dispose()

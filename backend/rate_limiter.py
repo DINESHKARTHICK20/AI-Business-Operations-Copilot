@@ -56,6 +56,43 @@ class RateLimitStorageError(Exception):
     pass
 
 
+def _parse_utc_timestamp(raw_val) -> Optional[datetime]:
+    """Normalize SQLite/MySQL date/datetime/ISO strings into naive UTC datetime safely."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        if raw_val.tzinfo is not None:
+            return raw_val.astimezone(timezone.utc).replace(tzinfo=None)
+        return raw_val
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if not cleaned:
+            return None
+        try:
+            iso = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+            parsed = datetime.fromisoformat(iso)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            return parsed
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(cleaned, fmt)
+            except ValueError:
+                continue
+    logger.warning("Malformed rate_limit timestamp encountered (%r); treating as non-active.", raw_val)
+    return None
+
+
+def _remaining_utc_seconds(expires_at, now_utc: datetime, fallback_seconds: int = 0) -> int:
+    """Safely normalize timestamps across SQLite and MySQL before computing remaining seconds."""
+    parsed = _parse_utc_timestamp(expires_at)
+    if parsed is None:
+        return fallback_seconds
+    return max(0, int((parsed - now_utc).total_seconds()))
+
+
 def get_trusted_proxies() -> Set[str]:
     """Load trusted proxies from environment variable TRUSTED_PROXIES."""
     configured = os.environ.get("TRUSTED_PROXIES", "").strip()
@@ -178,14 +215,16 @@ class DistributedRateLimiter:
                 row = conn.execute(
                     text(
                         "SELECT attempts, expires_at FROM rate_limits "
-                        "WHERE rate_key = :key AND expires_at > :now"
+                        "WHERE rate_key = :key"
                     ),
-                    {"key": full_key, "now": now_utc},
+                    {"key": full_key},
                 ).fetchone()
 
                 if row:
-                    attempts = row[0]
-                    return attempts >= limit
+                    parsed_exp = _parse_utc_timestamp(row[1])
+                    if parsed_exp is not None and parsed_exp > now_utc:
+                        attempts = int(row[0] or 0)
+                        return attempts >= limit
                 return False
         except Exception as exc:
             safe_exc = sanitize_sensitive_text(str(exc))
@@ -206,14 +245,16 @@ class DistributedRateLimiter:
                 row = conn.execute(
                     text(
                         "SELECT attempts, expires_at FROM rate_limits "
-                        "WHERE rate_key = :key AND expires_at > :now"
+                        "WHERE rate_key = :key"
                     ),
-                    {"key": full_key, "now": now_utc},
+                    {"key": full_key},
                 ).fetchone()
 
-                if row and (threshold is None or row[0] >= threshold):
-                    exp = row[1]
-                    rem = int((exp - now_utc).total_seconds())
+                if row and (threshold is None or int(row[0] or 0) >= threshold):
+                    parsed_exp = _parse_utc_timestamp(row[1])
+                    if parsed_exp is None or parsed_exp <= now_utc:
+                        return 0
+                    rem = int((parsed_exp - now_utc).total_seconds())
                     return max(1, rem)
                 return 0
         except Exception as exc:
@@ -250,6 +291,13 @@ class DistributedRateLimiter:
                         text("SELECT attempts, expires_at FROM rate_limits WHERE rate_key = :key"),
                         {"key": full_key}
                     ).fetchone()
+                    if not is_mysql_mode() and existing_row is not None:
+                        parsed_exp = _parse_utc_timestamp(existing_row[1])
+                        if parsed_exp is None or parsed_exp <= now_utc:
+                            conn.execute(
+                                text("UPDATE rate_limits SET expires_at = :now WHERE rate_key = :key"),
+                                {"key": full_key, "now": now_utc},
+                            )
 
                     # If key does NOT exist, allocating a new row increases storage.
                     # Enforce storage ceiling to protect database capacity with race-safe lock:
@@ -378,10 +426,18 @@ class DistributedRateLimiter:
             try:
                 with engine.begin() as conn:
                     # Check capacity if row does not exist
-                    row_exists = conn.execute(
-                        text("SELECT 1 FROM rate_limits WHERE rate_key = :key"),
+                    existing_exp = conn.execute(
+                        text("SELECT expires_at FROM rate_limits WHERE rate_key = :key"),
                         {"key": full_key}
-                    ).scalar()
+                    ).fetchone()
+                    row_exists = existing_exp is not None
+                    if not is_mysql_mode() and existing_exp is not None:
+                        parsed_exp = _parse_utc_timestamp(existing_exp[0])
+                        if parsed_exp is None or parsed_exp <= now_utc:
+                            conn.execute(
+                                text("UPDATE rate_limits SET expires_at = :now WHERE rate_key = :key"),
+                                {"key": full_key, "now": now_utc},
+                            )
 
                     if not row_exists:
                         locked = _acquire_alloc_lock(conn, timeout=10.0)
@@ -492,12 +548,8 @@ class DistributedRateLimiter:
                         {"key": full_key}
                     ).fetchone()
 
-                    curr_attempts, expires_at = row[0], row[1]
-                    if isinstance(expires_at, str):
-                        expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-                    if getattr(expires_at, "tzinfo", None) is not None:
-                        expires_at = expires_at.replace(tzinfo=None)
-                    rem = max(1, int((expires_at - now_utc).total_seconds()))
+                    curr_attempts, expires_at = int(row[0] or 0), row[1]
+                    rem = max(1, _remaining_utc_seconds(expires_at, now_utc, fallback_seconds=win))
 
                     if curr_attempts <= max_attempts:
                         return True, curr_attempts, rem
@@ -595,22 +647,23 @@ class DistributedRateLimiter:
                 row = conn.execute(
                     text(
                         "SELECT attempts, expires_at FROM rate_limits "
-                        "WHERE rate_key = :key AND expires_at > :now"
+                        "WHERE rate_key = :key"
                     ),
-                    {"key": full_key, "now": now_utc},
+                    {"key": full_key},
                 ).fetchone()
 
                 if row:
-                    attempts = row[0]
-                    exp = row[1]
-                    rem = max(0, int((exp - now_utc).total_seconds())) if attempts >= limit else 0
-                    return {
-                        "attempts": attempts,
-                        "limit": limit,
-                        "is_blocked": attempts >= limit,
-                        "remaining_seconds": rem,
-                        "window_seconds": self.window_seconds,
-                    }
+                    parsed_exp = _parse_utc_timestamp(row[1])
+                    if parsed_exp is not None and parsed_exp > now_utc:
+                        attempts = int(row[0] or 0)
+                        rem = max(0, int((parsed_exp - now_utc).total_seconds())) if attempts >= limit else 0
+                        return {
+                            "attempts": attempts,
+                            "limit": limit,
+                            "is_blocked": attempts >= limit,
+                            "remaining_seconds": rem,
+                            "window_seconds": self.window_seconds,
+                        }
                 return {
                     "attempts": 0,
                     "limit": limit,

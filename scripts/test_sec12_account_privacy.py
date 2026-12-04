@@ -22,7 +22,7 @@ Covers all 18 mandatory security test areas:
 15. Session inactivity timeout compatibility
 16. Existing CSRF and session security
 17. Sensitive response caching prevention
-18. Existing business data integrity (545 records, ₹14,245,982.00)
+18. Existing business data integrity (dynamic pre/post baseline parity)
 """
 
 import os
@@ -49,6 +49,7 @@ from starlette.testclient import TestClient
 from backend.ai_backend import app, login_limiter, hash_password
 from backend.database import get_db, engine
 from sqlalchemy import text
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 
 def find_browser():
@@ -107,6 +108,7 @@ class SEC12AccountPrivacySuite:
         print("=" * 72)
         print(" SEC-12 ACCOUNT INFORMATION DISCLOSURE & PRIVACY HARDENING")
         print("=" * 72)
+        pre_baseline = capture_db_baseline(engine)
 
         # -------------------------------------------------------------
         # 1. Unauthenticated Rate-Limit-Status Access
@@ -585,28 +587,28 @@ class SEC12AccountPrivacySuite:
         print("\n--- 18. MySQL Business Data Integrity ---")
         self.cleanup()
 
-        with engine.connect() as conn:
-            user_cnt = conn.execute(text("SELECT COUNT(*) FROM users;")).scalar()
-            cust_cnt = conn.execute(text("SELECT COUNT(*) FROM customers;")).scalar()
-            prod_cnt = conn.execute(text("SELECT COUNT(*) FROM products;")).scalar()
-            inv_cnt = conn.execute(text("SELECT COUNT(*) FROM invoices;")).scalar()
-            archive_cnt = conn.execute(text("SELECT COUNT(*) FROM legacy_orphans_archive;")).scalar()
-            inv_amt = Decimal(str(conn.execute(text("SELECT SUM(amount_num) FROM invoices;")).scalar()))
-
-        data_clean = (
-            user_cnt == 81
-            and cust_cnt == 31
-            and prod_cnt == 24
-            and inv_cnt == 49
-            and archive_cnt == 8
-            and inv_amt == Decimal("14245982.00")
+        post_baseline = capture_db_baseline(engine)
+        data_clean, baseline_diff = compare_db_baselines(
+            pre_baseline,
+            post_baseline,
+            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
         )
+        c_pre = pre_baseline["counts"]
+        c_post = post_baseline["counts"]
+        inv_amt = Decimal(post_baseline["financial"]["sum_amount_num"])
 
         self.record_test(
             "TEST-18",
-            "MySQL Business Data Cleanliness Verification (545 Records & Financial Sum Intact)",
+            "MySQL Business Data Cleanliness Verification (Dynamic Pre/Post Baseline Parity)",
             data_clean,
-            f"Users: {user_cnt}/81, Custs: {cust_cnt}/31, Prods: {prod_cnt}/24, Invs: {inv_cnt}/49, Archives: {archive_cnt}/8, Revenue: ₹{inv_amt:,.2f}"
+            (
+                f"Users: {c_post.get('users')}/{c_pre.get('users')}, "
+                f"Custs: {c_post.get('customers')}/{c_pre.get('customers')}, "
+                f"Prods: {c_post.get('products')}/{c_pre.get('products')}, "
+                f"Invs: {c_post.get('invoices')}/{c_pre.get('invoices')}, "
+                f"Archives: {c_post.get('legacy_orphans_archive')}/{c_pre.get('legacy_orphans_archive')}, "
+                f"Revenue: ₹{inv_amt:,.2f}, Diff={baseline_diff}"
+            )
         )
 
         passed_cnt = sum(1 for t in self.test_records if t["passed"])
