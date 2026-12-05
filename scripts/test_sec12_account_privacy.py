@@ -42,12 +42,22 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-# Enforce MySQL mode
-os.environ["USE_MYSQL"] = "true"
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    create_isolated_fixture_user,
+    isolated_frontend_server,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
 
 from starlette.testclient import TestClient
 from backend.ai_backend import app, login_limiter, hash_password
 from backend.database import get_db, engine
+assert_isolated_engine(engine)
 from sqlalchemy import text
 from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
@@ -72,6 +82,7 @@ class SEC12AccountPrivacySuite:
         self.disposable_emails = []
         self.disposable_tokens = []
         self.disposable_user_ids = []
+        self._pre_rate_keys = snapshot_rate_limit_keys(engine)
 
     def record_test(self, test_id: str, desc: str, passed: bool, detail: str = ""):
         self.test_records.append({
@@ -92,15 +103,15 @@ class SEC12AccountPrivacySuite:
                 c = conn.cursor()
                 for tok in self.disposable_tokens:
                     c.execute("DELETE FROM user_sessions WHERE token = ?", (tok,))
-                for uid in self.disposable_user_ids:
-                    c.execute("DELETE FROM user_sessions WHERE user_id = ?", (uid,))
-                    c.execute("DELETE FROM users WHERE id = ?", (uid,))
+                conn.commit()
+            cleanup_isolated_users(engine, self.disposable_user_ids)
+            cleanup_new_rate_limit_keys(engine, self._pre_rate_keys)
+            with get_db() as conn:
+                c = conn.cursor()
                 for email in self.disposable_emails:
                     c.execute("DELETE FROM users WHERE LOWER(email) = LOWER(?)", (email,))
                     login_limiter.reset_account(email)
                 conn.commit()
-
-            # Exact rate-limit counters already reset above per disposable email
         except Exception as e:
             print(f"Cleanup warning: {e}")
 
@@ -110,12 +121,21 @@ class SEC12AccountPrivacySuite:
         print("=" * 72)
         pre_baseline = capture_db_baseline(engine)
 
+        # Create isolated primary & secondary disposable users inside bizops_test
+        u1 = create_isolated_fixture_user(TestClient(app, base_url="http://testserver"), "sec12_primary")
+        u2 = create_isolated_fixture_user(TestClient(app, base_url="http://testserver"), "sec12_other")
+        self.disposable_user_ids.extend([u1["user_id"], u2["user_id"]])
+        self.disposable_emails.extend([u1["email"], u2["email"]])
+        primary_uid = u1["user_id"]
+        primary_email = u1["email"]
+        other_email = u2["email"]
+
         # -------------------------------------------------------------
         # 1. Unauthenticated Rate-Limit-Status Access
         # -------------------------------------------------------------
         print("\n--- 1. Unauthenticated Rate-Limit-Status Access ---")
         res_unauth_bare = self.client.get("/api/auth/rate-limit-status")
-        res_unauth_query = self.client.get("/api/auth/rate-limit-status?email=dinesh@test.com")
+        res_unauth_query = self.client.get(f"/api/auth/rate-limit-status?email={primary_email}")
 
         unauth_blocked = (
             res_unauth_bare.status_code == 401
@@ -133,7 +153,7 @@ class SEC12AccountPrivacySuite:
         # 2. Registered vs Unregistered Account Information Exposure
         # -------------------------------------------------------------
         print("\n--- 2. Registered vs Unregistered Account Information Exposure ---")
-        res_probe_reg = self.client.get("/api/auth/rate-limit-status?email=dinesh@test.com")
+        res_probe_reg = self.client.get(f"/api/auth/rate-limit-status?email={primary_email}")
         res_probe_unreg = self.client.get("/api/auth/rate-limit-status?email=completely_fake_account_98765@nowhere.com")
 
         probe_identical = (
@@ -151,7 +171,6 @@ class SEC12AccountPrivacySuite:
         # 3. Cross-Account Lockout-Status Queries
         # -------------------------------------------------------------
         print("\n--- 3. Cross-Account Lockout-Status Queries ---")
-        # Authenticate User 1 (dinesh@test.com)
         now_utc = datetime.now(timezone.utc)
         now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
         exp_str = (now_utc + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
@@ -162,13 +181,13 @@ class SEC12AccountPrivacySuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at)
-                VALUES (?, 1, ?, ?, ?, ?)
-            """, (u1_token, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (u1_token, primary_uid, now_str, exp_str, now_str, now_str))
             conn.commit()
 
         # User 1 attempts to query User 2's email
         res_cross = self.client.get(
-            "/api/auth/rate-limit-status?email=audit_empty_1795145550@bizops.com",
+            f"/api/auth/rate-limit-status?email={other_email}",
             cookies={"session_token": u1_token}
         )
         cross_blocked = (
@@ -188,7 +207,7 @@ class SEC12AccountPrivacySuite:
         print("\n--- 4. Cross-Tenant Information Disclosure ---")
         # User 1 queries their OWN account
         res_own = self.client.get(
-            "/api/auth/rate-limit-status?email=dinesh@test.com",
+            f"/api/auth/rate-limit-status?email={primary_email}",
             cookies={"session_token": u1_token}
         )
         res_own_default = self.client.get(
@@ -198,7 +217,7 @@ class SEC12AccountPrivacySuite:
         own_account_ok = (
             res_own.status_code == 200
             and res_own_default.status_code == 200
-            and res_own.json().get("authenticated_email") == "dinesh@test.com"
+            and res_own.json().get("authenticated_email") == primary_email
             and "ip_rate_limit" in res_own.json()
         )
         self.record_test(
@@ -620,106 +639,110 @@ class SEC12AccountPrivacySuite:
 
     async def run_frontend_cdp_tests(self):
         import websockets
+        from urllib.parse import urlparse
 
         browser_bin = find_browser()
         temp_dir = tempfile.mkdtemp(prefix="bizops_sec12_browser_")
         debug_port = 9228
 
-        chrome_cmd = [
-            browser_bin,
-            "--headless=new",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={temp_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-fre",
-            "--inprivate",
-            "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--disable-translate",
-            "http://127.0.0.1:5173/"
-        ]
-        chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        await asyncio.sleep(2.0)
+        with isolated_frontend_server() as base_url:
+            target_url = f"{base_url}/"
+            target_port = str(urlparse(base_url).port or 5182)
+            chrome_cmd = [
+                browser_bin,
+                "--headless=new",
+                f"--remote-debugging-port={debug_port}",
+                f"--user-data-dir={temp_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-fre",
+                "--inprivate",
+                "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-translate",
+                target_url
+            ]
+            chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            await asyncio.sleep(2.0)
 
-        try:
-            ws_url = None
-            for _ in range(25):
-                await asyncio.sleep(0.4)
-                try:
-                    req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
-                    with urllib.request.urlopen(req, timeout=1) as resp:
-                        data = json.loads(resp.read().decode())
-                        for target in data:
-                            if target.get("type") == "page" and "5173" in target.get("url", ""):
-                                ws_url = target.get("webSocketDebuggerUrl")
-                                break
-                        if not ws_url:
+            try:
+                ws_url = None
+                for _ in range(25):
+                    await asyncio.sleep(0.4)
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
+                        with urllib.request.urlopen(req, timeout=1) as resp:
+                            data = json.loads(resp.read().decode())
                             for target in data:
-                                if target.get("type") == "page":
+                                if target.get("type") == "page" and target_port in target.get("url", ""):
                                     ws_url = target.get("webSocketDebuggerUrl")
                                     break
-                        if ws_url:
-                            break
+                            if not ws_url:
+                                for target in data:
+                                    if target.get("type") == "page":
+                                        ws_url = target.get("webSocketDebuggerUrl")
+                                        break
+                            if ws_url:
+                                break
+                    except Exception:
+                        pass
+
+                if not ws_url:
+                    raise RuntimeError("Could not connect to Chromium CDP WebSocket")
+
+                async with websockets.connect(ws_url, max_size=10_000_000) as ws:
+                    async def send_cmd(method, params=None):
+                        msg_id = int(time.time() * 1000) % 1000000
+                        await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                        while True:
+                            msg = await ws.recv()
+                            res = json.loads(msg)
+                            if res.get("id") == msg_id:
+                                return res.get("result", {})
+
+                    async def eval_js(expr):
+                        r = await send_cmd("Runtime.evaluate", {
+                            "expression": expr,
+                            "returnByValue": True,
+                            "awaitPromise": True
+                        })
+                        return r.get("result", {}).get("value")
+
+                    await send_cmd("Page.navigate", {"url": target_url})
+                    await asyncio.sleep(2.5)
+
+                    # Test frontend login error handling
+                    test_js = """
+                    (async () => {
+                        try {
+                            const res = await fetch('/api/auth/login', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ email: 'nonexistent@nowhere.com', password: 'BadPassword!2345' })
+                            });
+                            const data = await res.json();
+                            return { status: res.status, detail: data.detail };
+                        } catch (e) {
+                            return { error: String(e) };
+                        }
+                    })()
+                    """
+                    login_res = await eval_js(test_js)
+                    generic_ok = (login_res.get("status") == 401 and login_res.get("detail") == "Invalid email or password.")
+
+                    self.record_test(
+                        "TEST-14",
+                        "Frontend Generic Error & Cooldown Display via Headless Chrome",
+                        generic_ok,
+                        f"CDP fetch status: {login_res.get('status')}, Detail: '{login_res.get('detail')}'"
+                    )
+            finally:
+                try:
+                    chrome_proc.terminate()
+                    chrome_proc.wait(timeout=3)
                 except Exception:
                     pass
-
-            if not ws_url:
-                raise RuntimeError("Could not connect to Chromium CDP WebSocket")
-
-            async with websockets.connect(ws_url, max_size=10_000_000) as ws:
-                async def send_cmd(method, params=None):
-                    msg_id = int(time.time() * 1000) % 1000000
-                    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-                    while True:
-                        msg = await ws.recv()
-                        res = json.loads(msg)
-                        if res.get("id") == msg_id:
-                            return res.get("result", {})
-
-                async def eval_js(expr):
-                    r = await send_cmd("Runtime.evaluate", {
-                        "expression": expr,
-                        "returnByValue": True,
-                        "awaitPromise": True
-                    })
-                    return r.get("result", {}).get("value")
-
-                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
-                await asyncio.sleep(2.5)
-
-                # Test frontend login error handling
-                test_js = """
-                (async () => {
-                    try {
-                        const res = await fetch('/api/auth/login', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ email: 'nonexistent@nowhere.com', password: 'BadPassword!2345' })
-                        });
-                        const data = await res.json();
-                        return { status: res.status, detail: data.detail };
-                    } catch (e) {
-                        return { error: String(e) };
-                    }
-                })()
-                """
-                login_res = await eval_js(test_js)
-                generic_ok = (login_res.get("status") == 401 and login_res.get("detail") == "Invalid email or password.")
-
-                self.record_test(
-                    "TEST-14",
-                    "Frontend Generic Error & Cooldown Display via Headless Chrome",
-                    generic_ok,
-                    f"CDP fetch status: {login_res.get('status')}, Detail: '{login_res.get('detail')}'"
-                )
-        finally:
-            try:
-                chrome_proc.terminate()
-                chrome_proc.wait(timeout=3)
-            except Exception:
-                pass
 
 
 if __name__ == "__main__":

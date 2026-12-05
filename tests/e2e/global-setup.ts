@@ -4,9 +4,11 @@ import type { FullConfig } from '@playwright/test';
 
 interface IsolationManifest {
   isolated: boolean;
+  dbMode: string;
   dbEngine: string;
   useMysql: boolean;
   disableDotenv: boolean;
+  databaseName?: string;
   hasLegacyPasswordCol: boolean;
   dbRelativePath: string;
   backendPort: number;
@@ -16,7 +18,9 @@ interface IsolationManifest {
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
   const rootDir = process.cwd();
-  const baseURL = config.projects[0]?.use?.baseURL || 'http://127.0.0.1:5179';
+  const expectedMode = (process.env.PLAYWRIGHT_DB_MODE || 'sqlite').toLowerCase();
+  const defaultPort = expectedMode === 'mysql' ? '5180' : '5179';
+  const baseURL = config.projects[0]?.use?.baseURL || `http://127.0.0.1:${defaultPort}`;
   const parsedUrl = new URL(baseURL);
 
   if (parsedUrl.port === '5173' && process.env.PLAYWRIGHT_ALLOW_LIVE_READONLY !== '1') {
@@ -38,20 +42,32 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as IsolationManifest;
-  if (
+  const manifestMode = (manifest.dbMode || (manifest.useMysql ? 'mysql' : 'sqlite')).toLowerCase();
+  const commonInvalid =
     manifest.isolated !== true ||
-    manifest.useMysql !== false ||
     manifest.disableDotenv !== true ||
-    manifest.dbEngine !== 'sqlite' ||
     manifest.hasLegacyPasswordCol !== false ||
     manifest.backendPort === 8000 ||
     manifest.frontendPort === 5173 ||
-    !manifest.dbRelativePath.startsWith('test-results/') ||
-    manifest.dbRelativePath.includes('backend/') ||
-    manifest.dbRelativePath.includes('bizops_staging')
-  ) {
+    manifestMode !== expectedMode ||
+    manifest.dbRelativePath.includes('bizops_staging');
+
+  const sqliteInvalid =
+    expectedMode === 'sqlite' &&
+    (manifest.useMysql !== false ||
+      manifest.dbEngine !== 'sqlite' ||
+      !manifest.dbRelativePath.startsWith('test-results/') ||
+      manifest.dbRelativePath.includes('backend/'));
+
+  const mysqlInvalid =
+    expectedMode === 'mysql' &&
+    (manifest.useMysql !== true ||
+      manifest.dbEngine !== 'mysql' ||
+      manifest.databaseName !== 'bizops_test');
+
+  if (commonInvalid || sqliteInvalid || mysqlInvalid) {
     throw new Error(
-      `DB ISOLATION GUARD: Invalid isolation manifest detected: ${JSON.stringify(manifest)}`
+      `DB ISOLATION GUARD: Invalid isolation manifest detected for mode='${expectedMode}': ${JSON.stringify(manifest)}`
     );
   }
 

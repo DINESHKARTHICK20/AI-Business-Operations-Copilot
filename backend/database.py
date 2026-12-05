@@ -11,7 +11,7 @@ import sqlite3
 import logging
 from pathlib import Path
 from typing import Generator, Dict, Any, Optional
-from urllib.parse import urlparse, quote_plus, unquote
+from urllib.parse import urlparse, quote, unquote
 from dotenv import load_dotenv
 
 # Ensure centralized environment & security config loads first (respecting BIZOPS_DISABLE_DOTENV)
@@ -48,7 +48,7 @@ def normalize_database_url(url: str) -> str:
         scheme, creds = scheme_and_rest.split("://", 1)
         if ":" in creds:
             user, pw = creds.split(":", 1)
-            encoded_pw = quote_plus(unquote(pw))
+            encoded_pw = quote(unquote(pw), safe="")
             url = f"{scheme}://{user}:{encoded_pw}@{host_part}"
     return url
 

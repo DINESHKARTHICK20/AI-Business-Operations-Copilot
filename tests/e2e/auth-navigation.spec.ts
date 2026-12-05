@@ -191,7 +191,7 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     ]);
     expect(lockRes.status()).toBe(429);
     expect(Number(lockRes.headers()['retry-after'] || '0')).toBeGreaterThan(0);
-    await expect(page.getByText(/Too many requests|rate limited/i).first()).toBeVisible();
+    await expect(page.getByText(/Too many failed login attempts|Too many requests|rate limited/i).first()).toBeVisible();
 
     runtimeMonitor.assertZeroUnexpectedErrors();
   });

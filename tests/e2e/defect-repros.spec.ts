@@ -32,6 +32,18 @@ async function apiPostJson(page: Page, url: string, body: unknown): Promise<{ st
   );
 }
 
+/**
+ * Open Audit Reproducers + Permanent Batch 1 Traceability Matrix
+ *
+ * Resolved Batch 1 defect regressions have been permanently converted into positive assertions in:
+ * - DEF-001 (Tenant SKU 409 conflict + cross-tenant isolation): crm-inventory-invoices.spec.ts & auth-navigation.spec.ts
+ * - DEF-002 (Login 429 lockout + Retry-After + UI banner): auth-navigation.spec.ts & scripts/test_batch1_regressions.py
+ * - DEF-004 (0% & multi-item invoice PDF + preview precision): crm-inventory-invoices.spec.ts & scripts/test_batch1_regressions.py
+ * - DEF-009 (AI Copilot React JSX escaping + javascript: link guard): employees-analytics-ai-settings.spec.ts
+ * - DEF-012 (Zero dummy data for new accounts / restarts): auth-navigation.spec.ts & scripts/test_batch1_regressions.py
+ * - DEF-013 (Reports all 6 canonical templates, math, filters & exports): employees-analytics-ai-settings.spec.ts
+ * - DEF-014 (Inventory Out of Stock/Critical/Low Stock/In Stock + Dashboard & Notification sync): crm-inventory-invoices.spec.ts
+ */
 base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
   base('reproduces remaining open UI/API defects cleanly using single disposable tenant setup', async ({
     page,

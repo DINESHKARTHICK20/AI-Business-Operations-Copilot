@@ -42,6 +42,7 @@ node_modules/
 .pnp.js
 .npm/
 .yarn/
+.pnpm-store/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -72,6 +73,8 @@ htmlcov/
 .hypothesis/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
+coverage.xml
 
 # ─── 6. Frontend Build Outputs & Tooling Caches ─────────────
 dist/
@@ -80,9 +83,11 @@ build/
 out/
 .next/
 .vite/
+.cache/
 .eslintcache
+*.tsbuildinfo
 
-# ─── 7. SQLite Databases, WAL, SHM & Dump Files ─────────────
+# ─── 7. Local Databases, WAL/SHM Sidecars & Sensitive Dumps ───
 *.db
 *.sqlite
 *.sqlite3
@@ -92,14 +97,17 @@ out/
 *.db-shm
 *.sqlite-wal
 *.sqlite-shm
-backend/*.db
-backend/*.sqlite
-backend/*.sqlite3
-backend/*.db-wal
-backend/*.db-shm
 *.bak
+*.backup
 *.dump
+*.dump.sql
+*_backup*.sql
+*-backup*.sql
+bizops_*.sql
+dump.sql
 *.sql.gz
+*.sql.bz2
+*.sql.zip
 backups/
 
 # ─── 8. Log Files & Temporary Files ─────────────────────────
@@ -107,7 +115,6 @@ backups/
 logs/
 *.tmp
 *.temp
-.cache/
 .temp/
 tmp/
 scratch/
@@ -150,7 +157,7 @@ $RECYCLE.BIN/
 !backend/models/**/*.pkl
 !backend/models/**/*.joblib
 
-# Playwright
+# ─── 12. Playwright & Test Outputs ──────────────────────────
 /test-results/
 /playwright-report/
 /blob-report/

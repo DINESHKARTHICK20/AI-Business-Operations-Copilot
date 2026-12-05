@@ -40,11 +40,20 @@ import asyncio
 from decimal import Decimal
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-os.environ["USE_MYSQL"] = "true"
+
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_new_rate_limit_keys,
+    isolated_frontend_server,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
 
 # Dynamic disposable credentials generated per test run (zero hardcoded passwords)
 
@@ -84,7 +93,16 @@ class SEC11SessionTimeoutTestSuite:
         self.client = TestClient(app)
         self.disposable_tokens: List[str] = []
         self.disposable_user_ids: List[int] = []
+        self._default_uid: Optional[int] = None
+        assert_isolated_engine(engine)
+        self._pre_rate_keys = snapshot_rate_limit_keys(engine)
         self.pre_baseline = capture_db_baseline(engine)
+
+    def _ensure_default_user(self) -> int:
+        if self._default_uid is None:
+            uid, _, _ = self.create_disposable_user()
+            self._default_uid = uid
+        return self._default_uid
 
     def record(self, test_num: int, title: str, passed: bool, details: Dict[str, Any]):
         test_id = f"TEST-{test_num:02d}"
@@ -98,7 +116,8 @@ class SEC11SessionTimeoutTestSuite:
         if not passed:
             print(f"       Details: {details}")
 
-    def create_disposable_session(self, user_id: int = 1) -> str:
+    def create_disposable_session(self, user_id: Optional[int] = None) -> str:
+        target_uid = user_id if user_id is not None else self._ensure_default_user()
         with engine.connect() as conn:
             with conn.begin():
                 token = f"test_sec11_{secrets.token_urlsafe(32)}"
@@ -110,11 +129,12 @@ class SEC11SessionTimeoutTestSuite:
                 conn.execute(text("""
                     INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at, csrf_token)
                     VALUES (:token, :uid, :now, :exp, :now, :now, NULL, :csrf)
-                """), {"token": token, "uid": user_id, "now": now_str, "exp": exp_str, "csrf": csrf})
+                """), {"token": token, "uid": target_uid, "now": now_str, "exp": exp_str, "csrf": csrf})
                 self.disposable_tokens.append(token)
                 return token
 
     def cleanup(self):
+        self._default_uid = None
         if not self.disposable_tokens and not self.disposable_user_ids:
             return
         with engine.connect() as conn:
@@ -128,6 +148,7 @@ class SEC11SessionTimeoutTestSuite:
                     conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})
         self.disposable_tokens.clear()
         self.disposable_user_ids.clear()
+        cleanup_new_rate_limit_keys(engine, self._pre_rate_keys)
 
     def create_disposable_user(self):
         email = f"sec11_disp_{secrets.token_hex(6)}@disposable.local"
@@ -509,167 +530,171 @@ class SEC11SessionTimeoutTestSuite:
     # -------------------------------------------------------------------------
     async def run_browser_session_tests(self):
         import websockets
+        from urllib.parse import urlparse
 
         browser_bin = find_browser()
         temp_dir = tempfile.mkdtemp(prefix="bizops_sec11_browser_")
         debug_port = 9226
 
-        chrome_cmd = [
-            browser_bin,
-            "--headless=new",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={temp_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-fre",
-            "--inprivate",
-            "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--disable-translate",
-            "http://127.0.0.1:5173/"
-        ]
-        chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        await asyncio.sleep(2.0)
+        with isolated_frontend_server() as base_url:
+            target_url = f"{base_url}/"
+            target_port = str(urlparse(base_url).port or 5182)
+            chrome_cmd = [
+                browser_bin,
+                "--headless=new",
+                f"--remote-debugging-port={debug_port}",
+                f"--user-data-dir={temp_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-fre",
+                "--inprivate",
+                "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-translate",
+                target_url
+            ]
+            chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            await asyncio.sleep(2.0)
 
-        try:
-            ws_url = None
-            for _ in range(25):
-                await asyncio.sleep(0.4)
-                try:
-                    req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
-                    with urllib.request.urlopen(req, timeout=1) as resp:
-                        data = json.loads(resp.read().decode())
-                        for target in data:
-                            if "5173" in target.get("url", ""):
-                                ws_url = target.get("webSocketDebuggerUrl")
+            try:
+                ws_url = None
+                for _ in range(25):
+                    await asyncio.sleep(0.4)
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
+                        with urllib.request.urlopen(req, timeout=1) as resp:
+                            data = json.loads(resp.read().decode())
+                            for target in data:
+                                if target_port in target.get("url", ""):
+                                    ws_url = target.get("webSocketDebuggerUrl")
+                                    break
+                            if not ws_url and data:
+                                ws_url = data[0].get("webSocketDebuggerUrl")
+                            if ws_url:
                                 break
-                        if not ws_url and data:
-                            ws_url = data[0].get("webSocketDebuggerUrl")
-                        if ws_url:
-                            break
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
-            if not ws_url:
-                raise RuntimeError("Could not obtain Chromium CDP WebSocket debugger URL")
+                if not ws_url:
+                    raise RuntimeError("Could not obtain Chromium CDP WebSocket debugger URL")
 
-            async with websockets.connect(ws_url) as ws:
-                msg_id = 0
-                async def send(method, params=None):
-                    nonlocal msg_id
-                    msg_id += 1
-                    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-                    return msg_id
+                async with websockets.connect(ws_url) as ws:
+                    msg_id = 0
+                    async def send(method, params=None):
+                        nonlocal msg_id
+                        msg_id += 1
+                        await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                        return msg_id
 
-                async def wait_for_response(req_id, timeout=8.0):
-                    start = time.time()
-                    while time.time() - start < timeout:
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                            msg = json.loads(raw)
-                            if msg.get("id") == req_id:
-                                return msg.get("result", {})
-                        except asyncio.TimeoutError:
-                            pass
-                    return {}
+                    async def wait_for_response(req_id, timeout=8.0):
+                        start = time.time()
+                        while time.time() - start < timeout:
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                                msg = json.loads(raw)
+                                if msg.get("id") == req_id:
+                                    return msg.get("result", {})
+                            except asyncio.TimeoutError:
+                                pass
+                        return {}
 
-                async def eval_js(expr):
-                    rid = await send("Runtime.evaluate", {
-                        "expression": expr,
-                        "returnByValue": True,
-                        "awaitPromise": True
+                    async def eval_js(expr):
+                        rid = await send("Runtime.evaluate", {
+                            "expression": expr,
+                            "returnByValue": True,
+                            "awaitPromise": True
+                        })
+                        res = await wait_for_response(rid)
+                        if "exceptionDetails" in res:
+                            print("[CDP JS Exception]:", res.get("exceptionDetails"))
+                        return res.get("result", {}).get("value")
+
+                    await send("Page.enable")
+                    await send("Runtime.enable")
+                    await send("Page.navigate", {"url": target_url})
+                    await asyncio.sleep(2.5)
+
+                    # Register + login disposable user via browser fetch
+                    _, br_email, br_pw = self.create_disposable_user()
+                    login_ok = await eval_js(f"""
+                        (async () => {{
+                            try {{
+                                const res = await fetch('/api/auth/login', {{
+                                    method: 'POST',
+                                    headers: {{ 'Content-Type': 'application/json' }},
+                                    body: JSON.stringify({{ email: '{br_email}', password: '{br_pw}' }})
+                                }});
+                                return res.ok;
+                            }} catch (e) {{
+                                return String(e);
+                            }}
+                        }})()
+                    """)
+                    print(f"[browser] Login status: {login_ok}")
+                    await asyncio.sleep(1.0)
+
+                    # Scenario 15: Check session status and warning trigger
+                    status_res = await eval_js("""
+                        (async () => {
+                            const res = await fetch('/api/auth/session-status');
+                            if (!res.ok) return null;
+                            return await res.json();
+                        })()
+                    """)
+                    has_warning_logic = (status_res is not None and "warning_seconds" in status_res and status_res["warning_seconds"] == 120)
+                    self.record(15, "Browser Inactivity Warning Logic & API Status Functional", has_warning_logic, {
+                        "session_status": status_res
                     })
-                    res = await wait_for_response(rid)
-                    if "exceptionDetails" in res:
-                        print("[CDP JS Exception]:", res.get("exceptionDetails"))
-                    return res.get("result", {}).get("value")
 
-                await send("Page.enable")
-                await send("Runtime.enable")
-                await send("Page.navigate", {"url": "http://127.0.0.1:5173/"})
-                await asyncio.sleep(2.5)
-
-                # Register + login disposable user via browser fetch
-                _, br_email, br_pw = self.create_disposable_user()
-                login_ok = await eval_js(f"""
-                    (async () => {{
-                        try {{
-                            const res = await fetch('/api/auth/login', {{
+                    # Scenario 16: Continue Session works before expiration
+                    extend_res = await eval_js("""
+                        (async () => {
+                            const csrfRes = await fetch('/api/auth/csrf');
+                            const csrf = (await csrfRes.json()).csrf_token;
+                            const res = await fetch('/api/auth/session-extend', {
                                 method: 'POST',
-                                headers: {{ 'Content-Type': 'application/json' }},
-                                body: JSON.stringify({{ email: '{br_email}', password: '{br_pw}' }})
-                            }});
-                            return res.ok;
-                        }} catch (e) {{
-                            return String(e);
-                        }}
-                    }})()
-                """)
-                print(f"[browser] Login status: {login_ok}")
-                await asyncio.sleep(1.0)
+                                headers: { 'X-CSRF-Token': csrf }
+                            });
+                            if (!res.ok) return null;
+                            return await res.json();
+                        })()
+                    """)
+                    extend_ok = (extend_res is not None and extend_res.get("status") == "success")
+                    self.record(16, "Continue Session Endpoint Renews Inactivity Deadline", extend_ok, {
+                        "extend_result": extend_res
+                    })
 
-                # Scenario 15: Check session status and warning trigger
-                status_res = await eval_js("""
-                    (async () => {
-                        const res = await fetch('/api/auth/session-status');
-                        if (!res.ok) return null;
-                        return await res.json();
-                    })()
-                """)
-                has_warning_logic = (status_res is not None and "warning_seconds" in status_res and status_res["warning_seconds"] == 120)
-                self.record(15, "Browser Inactivity Warning Logic & API Status Functional", has_warning_logic, {
-                    "session_status": status_res
-                })
+                    # Scenario 17: Automatic browser logout on 401 inactivity
+                    auto_logout_ok = await eval_js("""
+                        (() => {
+                            window.dispatchEvent(new CustomEvent('bizops_unauthorized', {
+                                detail: { reason: 'Unauthorized - session expired due to inactivity' }
+                            }));
+                            const hasToken = localStorage.getItem('bizops_session_token');
+                            return hasToken === null;
+                        })()
+                    """)
+                    self.record(17, "Automatic Browser Logout Clears Tokens and Redirects on Expiration", auto_logout_ok, {
+                        "tokens_cleared": auto_logout_ok
+                    })
 
-                # Scenario 16: Continue Session works before expiration
-                extend_res = await eval_js("""
-                    (async () => {
-                        const csrfRes = await fetch('/api/auth/csrf');
-                        const csrf = (await csrfRes.json()).csrf_token;
-                        const res = await fetch('/api/auth/session-extend', {
-                            method: 'POST',
-                            headers: { 'X-CSRF-Token': csrf }
-                        });
-                        if (!res.ok) return null;
-                        return await res.json();
-                    })()
-                """)
-                extend_ok = (extend_res is not None and extend_res.get("status") == "success")
-                self.record(16, "Continue Session Endpoint Renews Inactivity Deadline", extend_ok, {
-                    "extend_result": extend_res
-                })
+                    # Scenario 18: Multi-tab logout synchronization via storage event
+                    multitab_sync_ok = await eval_js("""
+                        (() => {
+                            window.dispatchEvent(new StorageEvent('storage', {
+                                key: 'bizops_logout_sync',
+                                newValue: JSON.stringify({ reason: 'Your session has expired due to inactivity', time: Date.now() })
+                            }));
+                            return true;
+                        })()
+                    """)
+                    self.record(18, "Multi-Tab Logout Synchronization Propagates Across Windows", multitab_sync_ok, {
+                        "storage_event_dispatched": multitab_sync_ok
+                    })
 
-                # Scenario 17: Automatic browser logout on 401 inactivity
-                auto_logout_ok = await eval_js("""
-                    (() => {
-                        window.dispatchEvent(new CustomEvent('bizops_unauthorized', {
-                            detail: { reason: 'Unauthorized - session expired due to inactivity' }
-                        }));
-                        const hasToken = localStorage.getItem('bizops_session_token');
-                        return hasToken === null;
-                    })()
-                """)
-                self.record(17, "Automatic Browser Logout Clears Tokens and Redirects on Expiration", auto_logout_ok, {
-                    "tokens_cleared": auto_logout_ok
-                })
-
-                # Scenario 18: Multi-tab logout synchronization via storage event
-                multitab_sync_ok = await eval_js("""
-                    (() => {
-                        window.dispatchEvent(new StorageEvent('storage', {
-                            key: 'bizops_logout_sync',
-                            newValue: JSON.stringify({ reason: 'Your session has expired due to inactivity', time: Date.now() })
-                        }));
-                        return true;
-                    })()
-                """)
-                self.record(18, "Multi-Tab Logout Synchronization Propagates Across Windows", multitab_sync_ok, {
-                    "storage_event_dispatched": multitab_sync_ok
-                })
-
-        finally:
-            chrome_proc.kill()
+            finally:
+                chrome_proc.kill()
 
     # -------------------------------------------------------------------------
     # Scenario 19: CSRF and cookie security remain functional

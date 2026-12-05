@@ -31,8 +31,21 @@ from unittest.mock import patch, Mock
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT_DIR)
 
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_new_rate_limit_keys,
+    isolated_frontend_server,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
+
 from sqlalchemy import text
 from backend.database import engine, is_mysql_mode
+
+assert is_mysql_mode()
+assert_isolated_engine(engine)
 from backend.rate_limiter import (
     get_client_ip,
     login_limiter,
@@ -80,10 +93,9 @@ def cleanup_test_artifacts():
     try:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
-            try:
-                conn.execute(text("DELETE FROM activity_logs WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
-            except Exception:
-                pass
+            conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
+            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
+            conn.execute(text("DELETE FROM customers WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
             conn.execute(text("DELETE FROM users WHERE email LIKE '%sec09%'"))
             conn.execute(text("DELETE FROM rate_limits WHERE rate_key LIKE '%sec09%' OR rate_key LIKE '%cap_test%' OR rate_key LIKE '%atomic_test%'"))
         purge_all_leases()
@@ -92,6 +104,7 @@ def cleanup_test_artifacts():
 
 
 cleanup_test_artifacts()
+_pre_rate_keys = snapshot_rate_limit_keys(engine)
 pre_baseline = capture_db_baseline(engine)
 client = TestClient(app)
 
@@ -457,14 +470,12 @@ print("\n--- Test 12: Forwarding-header spoofing through real Vite proxy ---")
 # Ensure DEFAULT_TRUSTED_PROXIES does not contain 'testclient'
 assert "testclient" not in DEFAULT_TRUSTED_PROXIES, "'testclient' found in DEFAULT_TRUSTED_PROXIES production config!"
 
-# Send spoofed X-Forwarded-For header to the actual running Vite proxy on port 5173
+# Send spoofed X-Forwarded-For header through isolated Vite proxy (never active 5173)
 spoofed_ip = "198.51.100.77"
-req_vite = urllib.request.Request("http://localhost:5173/api/auth/csrf", headers={"X-Forwarded-For": spoofed_ip})
-try:
-    with urllib.request.urlopen(req_vite, timeout=3) as resp:
+with isolated_frontend_server() as base_url:
+    req_vite = urllib.request.Request(f"{base_url}/api/auth/csrf", headers={"X-Forwarded-For": spoofed_ip})
+    with urllib.request.urlopen(req_vite, timeout=5) as resp:
         assert resp.status == 200
-except Exception as e:
-    logger.warning("Vite proxy check warning: %s", e)
 
 # Direct untrusted connection to backend with spoofed header must be ignored by get_client_ip
 untrusted_mock_request = Mock(client=Mock(host="198.51.100.88"), headers={"X-Forwarded-For": "1.1.1.1"})
@@ -503,6 +514,7 @@ passed_tests += 1
 # ============================================================
 print("\n--- Test 14: Existing business data integrity ---")
 cleanup_test_artifacts()
+cleanup_new_rate_limit_keys(engine, _pre_rate_keys)
 
 post_baseline = capture_db_baseline(engine)
 parity_ok, parity_diff = compare_db_baselines(

@@ -35,8 +35,15 @@ from unittest.mock import patch, Mock
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT_DIR)
 
+from scripts.isolated_test_env import activate_isolated_mysql_env, assert_isolated_engine
+
+activate_isolated_mysql_env()
+
 from sqlalchemy import text
 from backend.database import engine, is_mysql_mode
+
+assert is_mysql_mode()
+assert_isolated_engine(engine)
 from backend.rate_limiter import (
     get_client_ip,
     login_limiter,
@@ -76,6 +83,9 @@ def cleanup_test_artifacts():
     try:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
+            conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
+            conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
+            conn.execute(text("DELETE FROM customers WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%sec09%')"))
             conn.execute(text("DELETE FROM users WHERE email LIKE '%sec09%'"))
             conn.execute(text("DELETE FROM rate_limits"))
     except Exception as e:

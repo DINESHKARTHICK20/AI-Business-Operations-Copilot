@@ -29,8 +29,20 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT_DIR)
 
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_new_rate_limit_keys,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
+
 from sqlalchemy import text
 from backend.database import engine, is_mysql_mode
+
+assert is_mysql_mode()
+assert_isolated_engine(engine)
 from backend.models import ConcurrencyLease
 from backend.rate_limiter import (
     login_limiter,
@@ -80,6 +92,7 @@ def cleanup_test_artifacts():
 
 
 cleanup_test_artifacts()
+_pre_rate_keys = snapshot_rate_limit_keys(engine)
 pre_baseline = capture_db_baseline(engine)
 client = TestClient(app)
 
@@ -538,6 +551,7 @@ passed_tests += 1
 # ============================================================
 print("\n--- Test 13: Business data integrity & cleanup ---")
 cleanup_test_artifacts()
+cleanup_new_rate_limit_keys(engine, _pre_rate_keys)
 
 post_baseline = capture_db_baseline(engine)
 parity_ok, parity_diff = compare_db_baselines(
