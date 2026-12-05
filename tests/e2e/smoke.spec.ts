@@ -18,20 +18,30 @@ test.describe('Playwright Setup & Read-Only Smoke Verification', () => {
     expect(fs.existsSync(manifestPath)).toBe(true);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
       isolated: boolean;
+      dbMode?: string;
       useMysql: boolean;
       disableDotenv: boolean;
+      databaseName?: string;
       dbEngine: string;
       dbRelativePath: string;
       frontendPort: number;
       backendPort: number;
     };
+    const expectedMode = (process.env.PLAYWRIGHT_DB_MODE || 'sqlite').toLowerCase();
     expect(manifest.isolated).toBe(true);
-    expect(manifest.useMysql).toBe(false);
     expect(manifest.disableDotenv).toBe(true);
-    expect(manifest.dbEngine).toBe('sqlite');
-    expect(manifest.dbRelativePath.startsWith('test-results/')).toBe(true);
     expect(manifest.frontendPort).not.toBe(5173);
     expect(manifest.backendPort).not.toBe(8000);
+    expect(manifest.dbRelativePath).not.toContain('bizops_staging');
+    if (expectedMode === 'mysql') {
+      expect(manifest.useMysql).toBe(true);
+      expect(manifest.dbEngine).toBe('mysql');
+      expect(manifest.databaseName).toBe('bizops_test');
+    } else {
+      expect(manifest.useMysql).toBe(false);
+      expect(manifest.dbEngine).toBe('sqlite');
+      expect(manifest.dbRelativePath.startsWith('test-results/')).toBe(true);
+    }
 
     // 2. Verify /health responds cleanly through the isolated Vite -> FastAPI proxy.
     const healthResponse = await request.get('/health');

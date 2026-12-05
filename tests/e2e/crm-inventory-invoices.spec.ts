@@ -35,6 +35,7 @@ test.describe('Phase 5, 6 & 7 — Customers, Inventory, Invoices, Billing Math, 
     await page.getByPlaceholder('selvaraj@company.in').fill('temp@disposable.example.com');
     await page.getByPlaceholder('Acme Enterprise Pvt. Ltd').fill('Temp Co');
     await page.getByRole('button', { name: 'Create Customer' }).click();
+    await expect(page.getByRole('heading', { name: 'Add New Customer' })).toBeHidden();
     await expect(page.getByRole('heading', { name: 'All Customers (2)' })).toBeVisible();
 
     // Cancel delete keeps record

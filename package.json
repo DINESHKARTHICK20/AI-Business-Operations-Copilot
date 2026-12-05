@@ -14,7 +14,9 @@
     "dev:backend": "python main.py",
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
-    "test:e2e:smoke": "playwright test tests/e2e/smoke.spec.ts"
+    "test:e2e:smoke": "playwright test tests/e2e/smoke.spec.ts",
+    "test:e2e:mysql": "node scripts/run_playwright_mysql.mjs",
+    "test:e2e:mysql:smoke": "node scripts/run_playwright_mysql.mjs tests/e2e/smoke.spec.ts"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",
@@ -86,10 +88,5 @@
     "tailwindcss": "^4.1.12",
     "typescript": "^7.0.2",
     "vite": "6.3.5"
-  },
-  "pnpm": {
-    "overrides": {
-      "vite": "6.3.5"
-    }
   }
 }

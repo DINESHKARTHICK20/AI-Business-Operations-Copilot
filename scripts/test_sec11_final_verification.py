@@ -24,8 +24,17 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-# Enforce MySQL mode
-os.environ["USE_MYSQL"] = "true"
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    create_isolated_fixture_user,
+    isolated_frontend_server,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
 
 from starlette.testclient import TestClient
 from backend.ai_backend import (
@@ -39,6 +48,7 @@ from backend.ai_backend import (
     parse_session_timestamp,
 )
 from backend.database import get_db, engine
+assert_isolated_engine(engine)
 from sqlalchemy import text
 from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
@@ -61,6 +71,8 @@ class SEC11FinalVerificationSuite:
         self.client = TestClient(app, base_url="http://testserver")
         self.test_records = []
         self.disposable_tokens = []
+        self.disposable_user_ids = []
+        self._pre_rate_keys = snapshot_rate_limit_keys(engine)
 
     def record_test(self, test_id: str, desc: str, passed: bool, detail: str = ""):
         self.test_records.append({
@@ -75,30 +87,52 @@ class SEC11FinalVerificationSuite:
             print(f"       Details: {detail}")
 
     def cleanup(self):
-        """Remove any disposable test sessions created during test execution."""
-        if not self.disposable_tokens:
-            return
+        """Remove any disposable test sessions and users created during test execution."""
         try:
             with get_db() as conn:
                 c = conn.cursor()
                 for tok in self.disposable_tokens:
                     c.execute("DELETE FROM user_sessions WHERE token = ?", (tok,))
                 conn.commit()
+            cleanup_isolated_users(engine, self.disposable_user_ids)
+            cleanup_new_rate_limit_keys(engine, self._pre_rate_keys)
+            self.disposable_tokens.clear()
+            self.disposable_user_ids.clear()
         except Exception as e:
             print(f"Warning during session cleanup: {e}")
+
+    def _seed_isolated_users(self):
+        u1 = create_isolated_fixture_user(TestClient(app, base_url="http://testserver"), "sec11_u1")
+        u2 = create_isolated_fixture_user(TestClient(app, base_url="http://testserver"), "sec11_u2")
+        self.disposable_user_ids.extend([u1["user_id"], u2["user_id"]])
+        c1 = TestClient(app, base_url="http://testserver")
+        c1.cookies.set("session_token", u1["session_token"])
+        c1.post(
+            "/api/customers",
+            json={"name": "Sec11 U1 Buyer", "email": "u1_cust@disposable.local", "company": "U1 Corp"},
+            headers={"X-CSRF-Token": u1["csrf_token"]},
+        )
+        c2 = TestClient(app, base_url="http://testserver")
+        c2.cookies.set("session_token", u2["session_token"])
+        c2.post(
+            "/api/customers",
+            json={"name": "Sec11 U2 Buyer", "email": "u2_cust@disposable.local", "company": "U2 Corp"},
+            headers={"X-CSRF-Token": u2["csrf_token"]},
+        )
+        return u1["user_id"], u2["user_id"]
 
     def run_tests(self):
         print("=" * 72)
         print(" SEC-11 FINAL TARGETED SESSION SECURITY VERIFICATION")
         print("=" * 72)
         pre_baseline = capture_db_baseline(engine)
+        u1_id, u2_id = self._seed_isolated_users()
 
         # -------------------------------------------------------------
         # 1. ATOMIC INACTIVITY EXPIRATION ENFORCEMENT
         # -------------------------------------------------------------
         print("\n--- 1. Atomic Inactivity Expiration Enforcement ---")
         
-        # Create a fresh test session for user_id = 1
         now_utc = datetime.now(timezone.utc)
         now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
         exp_str = (now_utc + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
@@ -109,8 +143,8 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (test_tok_1, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (test_tok_1, u1_id, now_str, exp_str, now_str, now_str))
             conn.commit()
 
         # Step 1: Active session request succeeds
@@ -161,8 +195,8 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (test_tok_2, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (test_tok_2, u1_id, now_str, exp_str, now_str, now_str))
             conn.commit()
 
         # Step A: Monotonic timestamp test - prevent older request from overwriting newer timestamp
@@ -228,8 +262,8 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (test_tok_3, legacy_created, far_future_exp, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (test_tok_3, u1_id, legacy_created, far_future_exp, now_str, now_str))
             conn.commit()
 
         # Attempt to access using legacy session
@@ -266,8 +300,8 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (test_tok_user, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (test_tok_user, u1_id, now_str, exp_str, now_str, now_str))
             conn.commit()
 
         res_clean_user = self.client.post(
@@ -319,22 +353,22 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (tok_u1_act, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (tok_u1_act, u1_id, now_str, exp_str, now_str, now_str))
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 52, ?, ?, ?, ?, NULL)
-            """, (tok_u2_act, now_str, exp_str, now_str, now_str))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (tok_u2_act, u2_id, now_str, exp_str, now_str, now_str))
             # Expired 2 days ago
             two_days_ago = (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (tok_u1_exp, two_days_ago, two_days_ago, two_days_ago, two_days_ago))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (tok_u1_exp, u1_id, two_days_ago, two_days_ago, two_days_ago, two_days_ago))
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 52, ?, ?, ?, ?, NULL)
-            """, (tok_u2_exp, two_days_ago, two_days_ago, two_days_ago, two_days_ago))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (tok_u2_exp, u2_id, two_days_ago, two_days_ago, two_days_ago, two_days_ago))
             conn.commit()
 
         # Run cleanup
@@ -396,7 +430,7 @@ class SEC11FinalVerificationSuite:
         res_cors = self.client.options(
             "/api/notifications",
             headers={
-                "Origin": "http://localhost:5173",
+                "Origin": "http://127.0.0.1:5180",
                 "Access-Control-Request-Method": "GET",
                 "Access-Control-Request-Headers": "X-Passive-Polling, Content-Type, X-CSRF-Token"
             }
@@ -416,8 +450,8 @@ class SEC11FinalVerificationSuite:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO user_sessions (token, user_id, created_at, expires_at, last_activity, last_activity_at, revoked_at)
-                VALUES (?, 1, ?, ?, ?, ?, NULL)
-            """, (tok_passive, now_str, exp_str, fixed_act, fixed_act))
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """, (tok_passive, u1_id, now_str, exp_str, fixed_act, fixed_act))
             conn.commit()
 
         # Send passive request with X-Passive-Polling header
@@ -529,133 +563,134 @@ class SEC11FinalVerificationSuite:
 
     async def run_multi_tab_browser_test(self):
         import websockets
+        from urllib.parse import urlparse
 
         browser_bin = find_browser()
         temp_dir = tempfile.mkdtemp(prefix="bizops_sec11_multitab_")
         debug_port = 9227
 
-        chrome_cmd = [
-            browser_bin,
-            "--headless=new",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={temp_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-fre",
-            "--inprivate",
-            "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--disable-translate",
-            "http://127.0.0.1:5173/"
-        ]
-        chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        await asyncio.sleep(2.0)
+        with isolated_frontend_server() as base_url:
+            target_url = f"{base_url}/"
+            target_port = str(urlparse(base_url).port or 5182)
+            chrome_cmd = [
+                browser_bin,
+                "--headless=new",
+                f"--remote-debugging-port={debug_port}",
+                f"--user-data-dir={temp_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-fre",
+                "--inprivate",
+                "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-translate",
+                target_url
+            ]
+            chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            await asyncio.sleep(2.0)
 
-        try:
-            ws_url = None
-            for _ in range(25):
-                await asyncio.sleep(0.4)
-                try:
-                    req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
-                    with urllib.request.urlopen(req, timeout=1) as resp:
-                        data = json.loads(resp.read().decode())
-                        for target in data:
-                            if target.get("type") == "page" and "5173" in target.get("url", ""):
-                                ws_url = target.get("webSocketDebuggerUrl")
-                                break
-                        if not ws_url:
+            try:
+                ws_url = None
+                for _ in range(25):
+                    await asyncio.sleep(0.4)
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
+                        with urllib.request.urlopen(req, timeout=1) as resp:
+                            data = json.loads(resp.read().decode())
                             for target in data:
-                                if target.get("type") == "page":
+                                if target.get("type") == "page" and target_port in target.get("url", ""):
                                     ws_url = target.get("webSocketDebuggerUrl")
                                     break
-                        if ws_url:
-                            break
-                except Exception:
-                    pass
+                            if not ws_url:
+                                for target in data:
+                                    if target.get("type") == "page":
+                                        ws_url = target.get("webSocketDebuggerUrl")
+                                        break
+                            if ws_url:
+                                break
+                    except Exception:
+                        pass
 
-            if not ws_url:
-                raise RuntimeError("Could not connect to Chromium CDP WebSocket")
+                if not ws_url:
+                    raise RuntimeError("Could not connect to Chromium CDP WebSocket")
 
-            async with websockets.connect(ws_url, max_size=10_000_000) as ws:
-                async def send_cmd(method, params=None):
-                    msg_id = int(time.time() * 1000) % 1000000
-                    await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-                    while True:
-                        msg = await ws.recv()
-                        res = json.loads(msg)
-                        if res.get("id") == msg_id:
-                            return res.get("result", {})
+                async with websockets.connect(ws_url, max_size=10_000_000) as ws:
+                    async def send_cmd(method, params=None):
+                        msg_id = int(time.time() * 1000) % 1000000
+                        await ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                        while True:
+                            msg = await ws.recv()
+                            res = json.loads(msg)
+                            if res.get("id") == msg_id:
+                                return res.get("result", {})
 
-                async def eval_js(expr):
-                    r = await send_cmd("Runtime.evaluate", {
-                        "expression": expr,
-                        "returnByValue": True,
-                        "awaitPromise": True
-                    })
-                    return r.get("result", {}).get("value")
+                    async def eval_js(expr):
+                        r = await send_cmd("Runtime.evaluate", {
+                            "expression": expr,
+                            "returnByValue": True,
+                            "awaitPromise": True
+                        })
+                        return r.get("result", {}).get("value")
 
-                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
-                await asyncio.sleep(2.5)
+                    await send_cmd("Page.navigate", {"url": target_url})
+                    await asyncio.sleep(2.5)
 
-                # Test 1: Storage event logout sync across tabs
-                # Trigger bizops_logout_sync in localStorage
-                sync_test_js = """
-                (() => {
-                    localStorage.setItem('bizops_logout_sync', JSON.stringify({
-                        reason: 'Your session has expired due to inactivity. Please sign in again.',
-                        time: Date.now()
-                    }));
-                    window.dispatchEvent(new StorageEvent('storage', {
-                        key: 'bizops_logout_sync',
-                        newValue: JSON.stringify({
+                    # Test 1: Storage event logout sync across tabs
+                    sync_test_js = """
+                    (() => {
+                        localStorage.setItem('bizops_logout_sync', JSON.stringify({
                             reason: 'Your session has expired due to inactivity. Please sign in again.',
                             time: Date.now()
-                        })
-                    }));
-                    return true;
-                })()
-                """
-                logout_synced = await eval_js(sync_test_js)
+                        }));
+                        window.dispatchEvent(new StorageEvent('storage', {
+                            key: 'bizops_logout_sync',
+                            newValue: JSON.stringify({
+                                reason: 'Your session has expired due to inactivity. Please sign in again.',
+                                time: Date.now()
+                            })
+                        }));
+                        return true;
+                    })()
+                    """
+                    logout_synced = await eval_js(sync_test_js)
 
-                # Test 2: Active touch sync across tabs
-                touch_test_js = """
-                (() => {
-                    const now = Date.now();
-                    localStorage.setItem('bizops_last_interaction', String(now));
-                    window.dispatchEvent(new StorageEvent('storage', {
-                        key: 'bizops_last_interaction',
-                        newValue: String(now)
-                    }));
-                    return true;
-                })()
-                """
-                touch_synced = await eval_js(touch_test_js)
+                    # Test 2: Active touch sync across tabs
+                    touch_test_js = """
+                    (() => {
+                        const now = Date.now();
+                        localStorage.setItem('bizops_last_interaction', String(now));
+                        window.dispatchEvent(new StorageEvent('storage', {
+                            key: 'bizops_last_interaction',
+                            newValue: String(now)
+                        }));
+                        return true;
+                    })()
+                    """
+                    touch_synced = await eval_js(touch_test_js)
 
-                # Test 3: Expired session resurrection via storage event MUST fail
-                resurrection_test_js = """
-                (() => {
-                    // Setting arbitrary user object without server session cannot grant access
-                    localStorage.setItem('bizops_user', JSON.stringify({ id: 999, name: 'Hacker', email: 'fake@hack.com' }));
-                    // Check if server session is validated
-                    return localStorage.getItem('bizops_session_token') === null;
-                })()
-                """
-                resurrection_prevented = await eval_js(resurrection_test_js)
+                    # Test 3: Expired session resurrection via storage event MUST fail
+                    resurrection_test_js = """
+                    (() => {
+                        localStorage.setItem('bizops_user', JSON.stringify({ id: 999, name: 'Hacker', email: 'fake@hack.com' }));
+                        return localStorage.getItem('bizops_session_token') === null;
+                    })()
+                    """
+                    resurrection_prevented = await eval_js(resurrection_test_js)
 
-                passed = bool(logout_synced and touch_synced and resurrection_prevented)
-                self.record_test(
-                    "TEST-09",
-                    "Multi-Tab Browser Inactivity & Logout Synchronization",
-                    passed,
-                    f"Logout sync: {logout_synced}, Touch sync: {touch_synced}, Storage resurrection prevented: {resurrection_prevented}"
-                )
-        finally:
-            try:
-                chrome_proc.terminate()
-                chrome_proc.wait(timeout=3)
-            except Exception:
-                pass
+                    passed = bool(logout_synced and touch_synced and resurrection_prevented)
+                    self.record_test(
+                        "TEST-09",
+                        "Multi-Tab Browser Inactivity & Logout Synchronization",
+                        passed,
+                        f"Logout sync: {logout_synced}, Touch sync: {touch_synced}, Storage resurrection prevented: {resurrection_prevented}"
+                    )
+            finally:
+                try:
+                    chrome_proc.terminate()
+                    chrome_proc.wait(timeout=3)
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

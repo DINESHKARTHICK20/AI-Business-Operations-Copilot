@@ -42,18 +42,26 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-# Enforce MySQL mode
-os.environ["USE_MYSQL"] = "true"
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_new_rate_limit_keys,
+    isolated_frontend_server,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env()
 
 
 def _mp_worker_create_invoice(task_args):
     """Top-level multiprocessing worker running inside an independent OS process."""
     token, csrf_tok, cust_id, prod_id, custom_inv_num = task_args
-    os.environ["USE_MYSQL"] = "true"
     sys.path.insert(0, str(PROJECT_ROOT))
+    from scripts.isolated_test_env import activate_isolated_mysql_env
+    activate_isolated_mysql_env(verify_live=False, verbose=False)
     from starlette.testclient import TestClient
     from backend.ai_backend import app
 
@@ -227,6 +235,7 @@ class SEC13VerificationSuite:
             for email in self.disposable_emails:
                 login_limiter.reset_account(email)
             conn.commit()
+        cleanup_new_rate_limit_keys(mysql_engine, getattr(self, "_pre_rate_keys", ()))
 
     def run_all(self):
         import pymupdf
@@ -239,6 +248,7 @@ class SEC13VerificationSuite:
         print("=" * 74)
 
         baseline_before = self._snapshot_baseline()
+        self._pre_rate_keys = snapshot_rate_limit_keys(mysql_engine)
         pre_db_baseline = capture_db_baseline(mysql_engine)
         print(f"Baseline BEFORE: invoices={baseline_before['invoices']}, items={baseline_before['invoice_items']}, sum(amount_num)=₹{baseline_before['sum_amount_num']:,.2f}")
 
@@ -714,6 +724,7 @@ class SEC13VerificationSuite:
 
     async def run_browser_invoice_workflow(self):
         import websockets
+        from urllib.parse import urlparse
 
         browser_bin = find_browser()
         temp_dir = tempfile.mkdtemp(prefix="bizops_sec13_browser_")
@@ -722,218 +733,221 @@ class SEC13VerificationSuite:
         b_email = f"browser_sec13_{rand}@disposable.local"
         self.disposable_emails.append(b_email)
 
-        chrome_cmd = [
-            browser_bin,
-            "--headless=new",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={temp_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-fre",
-            "--inprivate",
-            "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--disable-translate",
-            "http://127.0.0.1:5173/"
-        ]
-        chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        await asyncio.sleep(2.0)
+        with isolated_frontend_server() as base_url:
+            target_url = f"{base_url}/"
+            target_port = str(urlparse(base_url).port or 5182)
+            chrome_cmd = [
+                browser_bin,
+                "--headless=new",
+                f"--remote-debugging-port={debug_port}",
+                f"--user-data-dir={temp_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-fre",
+                "--inprivate",
+                "--disable-features=msFirstRunExperience,msEdgeWelcomePage",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-translate",
+                target_url
+            ]
+            chrome_proc = subprocess.Popen(chrome_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            await asyncio.sleep(2.0)
 
-        try:
-            ws_url = None
-            for _ in range(25):
-                await asyncio.sleep(0.4)
-                try:
-                    req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
-                    with urllib.request.urlopen(req, timeout=1) as resp:
-                        data = json.loads(resp.read().decode())
-                        for target in data:
-                            if target.get("type") == "page" and "5173" in target.get("url", ""):
-                                ws_url = target.get("webSocketDebuggerUrl")
-                                break
-                        if not ws_url:
+            try:
+                ws_url = None
+                for _ in range(25):
+                    await asyncio.sleep(0.4)
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{debug_port}/json")
+                        with urllib.request.urlopen(req, timeout=1) as resp:
+                            data = json.loads(resp.read().decode())
                             for target in data:
-                                if target.get("type") == "page":
+                                if target.get("type") == "page" and target_port in target.get("url", ""):
                                     ws_url = target.get("webSocketDebuggerUrl")
                                     break
-                        if ws_url:
-                            break
+                            if not ws_url:
+                                for target in data:
+                                    if target.get("type") == "page":
+                                        ws_url = target.get("webSocketDebuggerUrl")
+                                        break
+                            if ws_url:
+                                break
+                    except Exception:
+                        pass
+
+                if not ws_url:
+                    raise RuntimeError("Could not connect to Chromium CDP WebSocket")
+
+                async with websockets.connect(ws_url, max_size=10_000_000) as ws:
+                    msg_counter = 100
+                    async def send_cmd(method, params=None):
+                        nonlocal msg_counter
+                        msg_counter += 1
+                        mid = msg_counter
+                        await ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+                        while True:
+                            msg = await ws.recv()
+                            res = json.loads(msg)
+                            if res.get("id") == mid:
+                                return res.get("result", {})
+
+                    async def eval_js(expr):
+                        r = await send_cmd("Runtime.evaluate", {
+                            "expression": expr,
+                            "returnByValue": True,
+                            "awaitPromise": True
+                        })
+                        return r.get("result", {}).get("value")
+
+                    await send_cmd("Page.navigate", {"url": target_url})
+                    await asyncio.sleep(2.5)
+
+                    # Register + login disposable user via browser session, seed customer & product, reload UI
+                    setup_js = f"""
+                    (async () => {{
+                        const csrfRes = await fetch('/api/auth/csrf');
+                        const csrfPre = (await csrfRes.json()).csrf_token;
+                        const pw = 'K9#mP4$xQ7!vZ2wR';
+                        const reg = await fetch('/api/auth/register', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrfPre }},
+                            body: JSON.stringify({{
+                                name: 'Test Operator One',
+                                email: '{b_email}',
+                                password: pw,
+                                company: 'Acme Operations',
+                                biz_type: 'SaaS'
+                            }})
+                        }});
+                        if (!reg.ok) {{
+                            const errJ = await reg.json().catch(() => ({{}}));
+                            return {{ ok: false, step: 'register', status: reg.status, detail: errJ.detail }};
+                        }}
+
+                        const logRes = await fetch('/api/auth/login', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrfPre }},
+                            body: JSON.stringify({{ email: '{b_email}', password: pw }})
+                        }});
+                        if (!logRes.ok) {{
+                            const errL = await logRes.json().catch(() => ({{}}));
+                            return {{ ok: false, step: 'login', status: logRes.status, detail: errL.detail }};
+                        }}
+                        const logData = await logRes.json();
+                        const csrf = logData.csrf_token;
+
+                        const cust = await fetch('/api/customers', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                            body: JSON.stringify({{ name: 'Browser Client', email: 'bclient@test.com', company: 'Browser Client Corp', status: 'Active' }})
+                        }});
+                        const prod = await fetch('/api/inventory', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
+                            body: JSON.stringify({{ name: 'Browser Cloud License', sku: 'BR-CLD-01', category: 'SaaS', stock: 50, reorder: 5, price: '₹20,000', price_num: 20000 }})
+                        }});
+                        localStorage.setItem('bizops_active_page', 'invoices');
+                        return {{ ok: cust.ok && prod.ok, custStatus: cust.status, prodStatus: prod.status }};
+                    }})()
+                    """
+                    setup_res = await eval_js(setup_js)
+                    if not setup_res or not setup_res.get("ok"):
+                        raise RuntimeError(f"Browser disposable user setup failed: {setup_res}")
+
+                    await send_cmd("Page.reload")
+                    await asyncio.sleep(2.5)
+
+                    # Click "New Invoice" button in UI, verify modal opens, wait for async data & submit without invoice #
+                    ui_create_js = """
+                    (async () => {
+                        const sleep = ms => new Promise(r => setTimeout(r, ms));
+                        const waitFor = async (fn, timeoutMs = 6000) => {
+                            const deadline = Date.now() + timeoutMs;
+                            while (Date.now() < deadline) {
+                                const val = fn();
+                                if (val) return val;
+                                await sleep(150);
+                            }
+                            return fn();
+                        };
+                        const findBtn = (txt) => Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes(txt));
+
+                        const newBtn = await waitFor(() => findBtn('New Invoice'));
+                        if (!newBtn) return { ok: false, err: 'New Invoice button not found', snippet: document.body.innerText.slice(0, 600) };
+                        newBtn.click();
+
+                        const submitBtn = await waitFor(() => {
+                            const btn = findBtn('Save Invoice');
+                            const textOk = document.body.innerText.includes('Browser Client');
+                            return btn && textOk ? btn : null;
+                        });
+                        if (!submitBtn) return { ok: false, err: 'Save Invoice button or seeded customer not ready in modal', snippet: document.body.innerText.slice(0, 600) };
+                        submitBtn.click();
+
+                        const createdVisible = await waitFor(() => {
+                            const txt = document.body.innerText;
+                            return txt.includes('INV-2026-001') && txt.includes('Browser Client');
+                        });
+                        if (!createdVisible) {
+                            return {
+                                ok: false,
+                                err: 'Created invoice INV-2026-001 not visible in UI within timeout',
+                                snippet: document.body.innerText.slice(0, 800)
+                            };
+                        }
+
+                        // Fetch list via authenticated browser session to grab internal UUID id and test PDF download
+                        const invsRes = await fetch('/api/invoices');
+                        const invs = await invsRes.json();
+                        const created = invs.find(i => i.invoice_number === 'INV-2026-001') || invs[0];
+                        if (!created) return { ok: false, err: 'No invoice returned from /api/invoices' };
+                        const pdfRes = await fetch('/api/invoices/' + encodeURIComponent(created.id) + '/pdf');
+                        const pdfBlob = await pdfRes.blob();
+
+                        // Now test submitting duplicate custom number "INV-2026-001" through the UI modal
+                        const newBtn2 = await waitFor(() => findBtn('New Invoice'));
+                        if (!newBtn2) return { ok: false, err: 'Second New Invoice button not found' };
+                        newBtn2.click();
+
+                        const invInput = await waitFor(() => document.querySelector('input[placeholder*="Auto-generated"]'));
+                        if (!invInput) return { ok: false, err: 'Invoice # input not found' };
+                        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                        nativeSetter.call(invInput, 'INV-2026-001');
+                        invInput.dispatchEvent(new Event('input', { bubbles: true }));
+                        invInput.dispatchEvent(new Event('change', { bubbles: true }));
+                        await sleep(200);
+
+                        const submitBtn2 = await waitFor(() => findBtn('Save Invoice'));
+                        if (!submitBtn2) return { ok: false, err: 'Second Save Invoice button not found' };
+                        submitBtn2.click();
+
+                        const modalErr = await waitFor(() => document.body.innerText.includes('already exists'));
+
+                        return {
+                            ok: Boolean(createdVisible && pdfRes.ok && pdfBlob.size > 1000 && modalErr),
+                            internalId: created.id,
+                            invNum: created.invoice_number,
+                            pdfSize: pdfBlob.size,
+                            dup409Shown: Boolean(modalErr),
+                            snippet: modalErr ? undefined : document.body.innerText.slice(0, 800)
+                        };
+                    })()
+                    """
+                    ui_res = await eval_js(ui_create_js)
+                    passed = bool(ui_res and ui_res.get("ok"))
+                    self.record_test(
+                        "TEST-19",
+                        "Browser Invoice Creation, Duplicate 409 Alert & PDF Download via CDP",
+                        passed,
+                        f"Result: {ui_res}"
+                    )
+            finally:
+                try:
+                    chrome_proc.terminate()
+                    chrome_proc.wait(timeout=3)
                 except Exception:
                     pass
-
-            if not ws_url:
-                raise RuntimeError("Could not connect to Chromium CDP WebSocket")
-
-            async with websockets.connect(ws_url, max_size=10_000_000) as ws:
-                msg_counter = 100
-                async def send_cmd(method, params=None):
-                    nonlocal msg_counter
-                    msg_counter += 1
-                    mid = msg_counter
-                    await ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-                    while True:
-                        msg = await ws.recv()
-                        res = json.loads(msg)
-                        if res.get("id") == mid:
-                            return res.get("result", {})
-
-                async def eval_js(expr):
-                    r = await send_cmd("Runtime.evaluate", {
-                        "expression": expr,
-                        "returnByValue": True,
-                        "awaitPromise": True
-                    })
-                    return r.get("result", {}).get("value")
-
-                await send_cmd("Page.navigate", {"url": "http://127.0.0.1:5173/"})
-                await asyncio.sleep(2.5)
-
-                # Register + login disposable user via browser session, seed customer & product, reload UI
-                setup_js = f"""
-                (async () => {{
-                    const csrfRes = await fetch('/api/auth/csrf');
-                    const csrfPre = (await csrfRes.json()).csrf_token;
-                    const pw = 'K9#mP4$xQ7!vZ2wR';
-                    const reg = await fetch('/api/auth/register', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrfPre }},
-                        body: JSON.stringify({{
-                            name: 'Test Operator One',
-                            email: '{b_email}',
-                            password: pw,
-                            company: 'Acme Operations',
-                            biz_type: 'SaaS'
-                        }})
-                    }});
-                    if (!reg.ok) {{
-                        const errJ = await reg.json().catch(() => ({{}}));
-                        return {{ ok: false, step: 'register', status: reg.status, detail: errJ.detail }};
-                    }}
-
-                    const logRes = await fetch('/api/auth/login', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrfPre }},
-                        body: JSON.stringify({{ email: '{b_email}', password: pw }})
-                    }});
-                    if (!logRes.ok) {{
-                        const errL = await logRes.json().catch(() => ({{}}));
-                        return {{ ok: false, step: 'login', status: logRes.status, detail: errL.detail }};
-                    }}
-                    const logData = await logRes.json();
-                    const csrf = logData.csrf_token;
-
-                    const cust = await fetch('/api/customers', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
-                        body: JSON.stringify({{ name: 'Browser Client', email: 'bclient@test.com', company: 'Browser Client Corp', status: 'Active' }})
-                    }});
-                    const prod = await fetch('/api/inventory', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }},
-                        body: JSON.stringify({{ name: 'Browser Cloud License', sku: 'BR-CLD-01', category: 'SaaS', stock: 50, reorder: 5, price: '₹20,000', price_num: 20000 }})
-                    }});
-                    localStorage.setItem('bizops_active_page', 'invoices');
-                    return {{ ok: cust.ok && prod.ok, custStatus: cust.status, prodStatus: prod.status }};
-                }})()
-                """
-                setup_res = await eval_js(setup_js)
-                if not setup_res or not setup_res.get("ok"):
-                    raise RuntimeError(f"Browser disposable user setup failed: {setup_res}")
-
-                await send_cmd("Page.reload")
-                await asyncio.sleep(2.5)
-
-                # Click "New Invoice" button in UI, verify modal opens, wait for async data & submit without invoice #
-                ui_create_js = """
-                (async () => {
-                    const sleep = ms => new Promise(r => setTimeout(r, ms));
-                    const waitFor = async (fn, timeoutMs = 6000) => {
-                        const deadline = Date.now() + timeoutMs;
-                        while (Date.now() < deadline) {
-                            const val = fn();
-                            if (val) return val;
-                            await sleep(150);
-                        }
-                        return fn();
-                    };
-                    const findBtn = (txt) => Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes(txt));
-
-                    const newBtn = await waitFor(() => findBtn('New Invoice'));
-                    if (!newBtn) return { ok: false, err: 'New Invoice button not found', snippet: document.body.innerText.slice(0, 600) };
-                    newBtn.click();
-
-                    const submitBtn = await waitFor(() => {
-                        const btn = findBtn('Save Invoice');
-                        const textOk = document.body.innerText.includes('Browser Client');
-                        return btn && textOk ? btn : null;
-                    });
-                    if (!submitBtn) return { ok: false, err: 'Save Invoice button or seeded customer not ready in modal', snippet: document.body.innerText.slice(0, 600) };
-                    submitBtn.click();
-
-                    const createdVisible = await waitFor(() => {
-                        const txt = document.body.innerText;
-                        return txt.includes('INV-2026-001') && txt.includes('Browser Client');
-                    });
-                    if (!createdVisible) {
-                        return {
-                            ok: false,
-                            err: 'Created invoice INV-2026-001 not visible in UI within timeout',
-                            snippet: document.body.innerText.slice(0, 800)
-                        };
-                    }
-
-                    // Fetch list via authenticated browser session to grab internal UUID id and test PDF download
-                    const invsRes = await fetch('/api/invoices');
-                    const invs = await invsRes.json();
-                    const created = invs.find(i => i.invoice_number === 'INV-2026-001') || invs[0];
-                    if (!created) return { ok: false, err: 'No invoice returned from /api/invoices' };
-                    const pdfRes = await fetch('/api/invoices/' + encodeURIComponent(created.id) + '/pdf');
-                    const pdfBlob = await pdfRes.blob();
-
-                    // Now test submitting duplicate custom number "INV-2026-001" through the UI modal
-                    const newBtn2 = await waitFor(() => findBtn('New Invoice'));
-                    if (!newBtn2) return { ok: false, err: 'Second New Invoice button not found' };
-                    newBtn2.click();
-
-                    const invInput = await waitFor(() => document.querySelector('input[placeholder*="Auto-generated"]'));
-                    if (!invInput) return { ok: false, err: 'Invoice # input not found' };
-                    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                    nativeSetter.call(invInput, 'INV-2026-001');
-                    invInput.dispatchEvent(new Event('input', { bubbles: true }));
-                    invInput.dispatchEvent(new Event('change', { bubbles: true }));
-                    await sleep(200);
-
-                    const submitBtn2 = await waitFor(() => findBtn('Save Invoice'));
-                    if (!submitBtn2) return { ok: false, err: 'Second Save Invoice button not found' };
-                    submitBtn2.click();
-
-                    const modalErr = await waitFor(() => document.body.innerText.includes('already exists'));
-
-                    return {
-                        ok: Boolean(createdVisible && pdfRes.ok && pdfBlob.size > 1000 && modalErr),
-                        internalId: created.id,
-                        invNum: created.invoice_number,
-                        pdfSize: pdfBlob.size,
-                        dup409Shown: Boolean(modalErr),
-                        snippet: modalErr ? undefined : document.body.innerText.slice(0, 800)
-                    };
-                })()
-                """
-                ui_res = await eval_js(ui_create_js)
-                passed = bool(ui_res and ui_res.get("ok"))
-                self.record_test(
-                    "TEST-19",
-                    "Browser Invoice Creation, Duplicate 409 Alert & PDF Download via CDP",
-                    passed,
-                    f"Result: {ui_res}"
-                )
-        finally:
-            try:
-                chrome_proc.terminate()
-                chrome_proc.wait(timeout=3)
-            except Exception:
-                pass
 
 
 if __name__ == "__main__":

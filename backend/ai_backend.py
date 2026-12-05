@@ -3155,6 +3155,24 @@ def _validate_product_fields(name: Optional[str], sku: Optional[str], stock: int
     return sku.strip()
 
 
+def _resolve_product_price_num(price_str: Optional[str], explicit_num: Optional[float] = None) -> float:
+    """Resolve numeric product price from explicit price_num or formatted currency text."""
+    if explicit_num is not None and float(explicit_num) > 0:
+        return float(explicit_num)
+    cleaned = (
+        str(price_str or "")
+        .replace("₹", "")
+        .replace("$", "")
+        .replace(",", "")
+        .replace("/mo", "")
+        .strip()
+    )
+    if not cleaned:
+        return 0.0
+    val = _quantize_money(_to_decimal(cleaned, "0.00"))
+    return max(0.0, float(val))
+
+
 def _check_tenant_sku_conflict(cursor, user_id: int, clean_sku: str, exclude_id: Optional[int] = None) -> None:
     """Raise HTTP 409 Conflict if normalized SKU already exists within the authenticated tenant."""
     if exclude_id is None:
@@ -3175,6 +3193,7 @@ def _check_tenant_sku_conflict(cursor, user_id: int, clean_sku: str, exclude_id:
 def create_product(prod: ProductCreate, user: dict = Depends(get_authenticated_user)):
     clean_sku = _validate_product_fields(prod.name, prod.sku, prod.stock, prod.reorder)
     computed_status = _compute_product_status(prod.stock, prod.reorder)
+    resolved_price_num = _resolve_product_price_num(prod.price, prod.price_num)
     conn = get_db()
     cursor = conn.cursor()
     try:
@@ -3188,7 +3207,7 @@ def create_product(prod: ProductCreate, user: dict = Depends(get_authenticated_u
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             user["id"], prod.name.strip(), clean_sku, prod.category, prod.stock, prod.reorder,
-            prod.price, prod.price_num, computed_status, prod.trend,
+            prod.price, resolved_price_num, computed_status, prod.trend,
             prod.avg_daily_demand, prod.trend_factor, prod.promotion_factor
         ))
         new_id = cursor.lastrowid
@@ -3247,6 +3266,10 @@ def update_product(product_id: int, prod: ProductUpdate, user: dict = Depends(ge
         current["name"] = str(current["name"]).strip()
         current["sku"] = clean_sku
         current["status"] = _compute_product_status(int(current["stock"]), int(current["reorder"]))
+        if prod.price is not None and prod.price_num is None:
+            current["price_num"] = _resolve_product_price_num(current.get("price"), None)
+        else:
+            current["price_num"] = _resolve_product_price_num(current.get("price"), current.get("price_num"))
 
         cursor.execute("""
         UPDATE products SET
@@ -4067,8 +4090,7 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
                 elif prod_data.get("price_num") is not None and float(prod_data["price_num"]) > 0:
                     unit_price_dec = _quantize_money(_to_decimal(prod_data["price_num"], "0.00"))
                 else:
-                    cleaned_p = str(prod_data["price"]).replace("₹", "").replace("$", "").replace(",", "").replace("/mo", "").strip()
-                    unit_price_dec = _quantize_money(_to_decimal(cleaned_p, "0.00"))
+                    unit_price_dec = _quantize_money(_to_decimal(_resolve_product_price_num(prod_data.get("price"), None), "0.00"))
                 line_total_dec = _quantize_money(unit_price_dec * Decimal(str(item.quantity)))
                 subtotal_dec += line_total_dec
                 item_descriptions.append(f"{prod_data['name']} (x{item.quantity})")
@@ -5515,7 +5537,7 @@ def get_report_data(
                 }
             elif canonical_type == "inventory":
                 cursor.execute(
-                    "SELECT name, sku, stock, reorder, status, price_num FROM products WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
+                    "SELECT name, sku, stock, reorder, status, price_num, price FROM products WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
                     (user["id"],),
                 )
                 raw_rows = cursor.fetchall()
@@ -5523,7 +5545,10 @@ def get_report_data(
                 low_stock = sum(1 for r in raw_rows if str(r[4]).strip() in ("Low Stock", "Critical", "Out of Stock"))
                 total_units = sum(int(r[2] or 0) for r in raw_rows)
                 catalog_val = sum(
-                    (_quantize_money(_to_decimal(r[5], "0.00") * _to_decimal(r[2], "0")) for r in raw_rows),
+                    (
+                        _quantize_money(_to_decimal(_resolve_product_price_num(r[6], r[5]), "0.00") * _to_decimal(r[2], "0"))
+                        for r in raw_rows
+                    ),
                     Decimal("0.00"),
                 )
                 data = {

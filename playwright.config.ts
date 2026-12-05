@@ -1,6 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const frontendPort = Number(process.env.PLAYWRIGHT_FRONTEND_PORT || '5179');
+const dbMode = (process.env.PLAYWRIGHT_DB_MODE || 'sqlite').toLowerCase();
+const defaultFrontendPort = dbMode === 'mysql' ? '5180' : '5179';
+const frontendPort = Number(process.env.PLAYWRIGHT_FRONTEND_PORT || defaultFrontendPort);
 const baseURL = process.env.PLAYWRIGHT_BASE_URL || `http://127.0.0.1:${frontendPort}`;
 
 export default defineConfig({
@@ -14,7 +16,7 @@ export default defineConfig({
     timeout: 10_000,
   },
   globalTimeout: 10 * 60 * 1000,
-  outputDir: 'test-results',
+  outputDir: process.env.PLAYWRIGHT_OUTPUT_DIR || 'test-results/run-artifacts',
   reporter: [
     ['list'],
     ['html', { outputFolder: 'playwright-report', open: 'never' }],
