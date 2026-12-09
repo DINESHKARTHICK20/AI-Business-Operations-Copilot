@@ -246,13 +246,14 @@ def test_database_connection(url_override: Optional[str] = None) -> Dict[str, An
                     "error": None
                 }
         except Exception as e:
+            from backend.security_config import sanitize_sensitive_text
             return {
                 "status": "failed",
                 "safe_info": safe_info,
                 "test_scalar": None,
                 "foreign_keys_active": False,
                 "server_version": None,
-                "error": str(e)
+                "error": sanitize_sensitive_text(str(e))
             }
 
     # Test MySQL / PostgreSQL connection with isolated engine

@@ -53,12 +53,21 @@ export function makeTestUser(tag: string, overrides?: Partial<RegisteredUser>): 
 }
 
 export async function signUpThroughUi(page: Page, user: RegisteredUser): Promise<void> {
-  const alreadyOnLogin = await page.getByRole('heading', { name: 'Welcome back' }).isVisible().catch(() => false);
-  if (!alreadyOnLogin) {
-    await page.goto('/', { waitUntil: 'networkidle' });
+  const onSignUp = await page.getByRole('heading', { name: 'Create your account' }).isVisible().catch(() => false);
+  if (!onSignUp) {
+    const alreadyOnLogin = await page.getByRole('heading', { name: 'Welcome back' }).isVisible().catch(() => false);
+    if (!alreadyOnLogin) {
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      const signInBtn = page.getByRole('button', { name: 'Sign In', exact: true }).first();
+      const loginHeading = page.getByRole('heading', { name: 'Welcome back' });
+      await expect(signInBtn.or(loginHeading)).toBeVisible({ timeout: 10000 });
+      if (await signInBtn.isVisible().catch(() => false)) {
+        await signInBtn.click();
+      }
+    }
     await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+    await page.getByRole('button', { name: 'Create Account' }).click();
   }
-  await page.getByRole('button', { name: 'Create Account' }).click();
   await expect(page.getByRole('heading', { name: 'Create your account' })).toBeVisible();
 
   await page.getByPlaceholder('Enter your full name').fill(user.name);

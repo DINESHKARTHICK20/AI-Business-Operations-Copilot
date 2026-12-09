@@ -12,10 +12,18 @@ import unittest
 
 sys.path.insert(0, os.getcwd())
 
-# Force MySQL mode for testing against bizops_staging
-os.environ["USE_MYSQL"] = "true"
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env(verify_live=True, verbose=True)
 
 from backend.database import mysql_engine, text, get_db
+assert_isolated_engine(mysql_engine)
 from backend.ai_backend import app
 from starlette.testclient import TestClient
 from scripts.db_baseline import capture_db_baseline, compare_db_baselines
@@ -30,27 +38,13 @@ class TestCutoverReadiness(unittest.TestCase):
         cls.created_customer_ids = []
         cls.created_product_ids = []
         cls.created_invoice_ids = []
+        cls.pre_rate_keys = snapshot_rate_limit_keys(cls.engine)
         cls.pre_baseline = capture_db_baseline(cls.engine)
 
     @classmethod
     def tearDownClass(cls):
-        # Strictly remove only exact test-owned IDs created by this suite (no wildcard or activity-text deletions)
-        if not cls.created_user_ids:
-            return
-        with cls.engine.connect() as conn:
-            conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
-            for uid in cls.created_user_ids:
-                conn.execute(text("DELETE FROM invoice_items WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM invoices WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM products WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM customers WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM business_activities WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM notifications WHERE user_id = :u;"), {"u": uid})
-                conn.execute(text("DELETE FROM users WHERE id = :u;"), {"u": uid})
-            conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
-            conn.commit()
+        cleanup_isolated_users(cls.engine, cls.created_user_ids)
+        cleanup_new_rate_limit_keys(cls.engine, cls.pre_rate_keys)
         cls.created_user_ids.clear()
 
     def test_01_foreign_key_constraint_enforcement(self):
@@ -82,35 +76,47 @@ class TestCutoverReadiness(unittest.TestCase):
 
     def test_02_unique_constraint_enforcement(self):
         """Verify unique constraints prevent duplicates in MySQL (users.email, products SKU per user)."""
+        import secrets
+        dup_email = f"dup_chk_{secrets.token_hex(4)}@disposable.local"
+        with self.engine.begin() as conn:
+            uid = int(conn.execute(text(
+                "INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified) "
+                "VALUES ('Synth Unique', :em, '$2b$12$abcdefghijklmnopqrstuvwxyzABCDEFGH1234567890123456', 'Co', 'Retail', 1, 1)"
+            ), {"em": dup_email}).lastrowid)
+            type(self).created_user_ids.append(uid)
         with self.engine.connect() as conn:
-            # Duplicate email for users
             with self.assertRaises(Exception):
-                conn.execute(text("""
-                    INSERT INTO users (name, email, password_hash, company, biz_type, created_at, updated_at, is_active, is_verified)
-                    VALUES ('Duplicate Dinesh', 'dinesh@test.com', '$2b$12$Iw/dDnjia7OS3RC9CzOIZeH0YvbUZdZtVSBd/v5JF7IorTZ8a/83a', 'Co', 'Retail', '2026-11-23 00:00:00', '2026-11-23 00:00:00', 1, 1);
-                """))
+                conn.execute(text(
+                    "INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified) "
+                    "VALUES ('Duplicate', :em, '$2b$12$abcdefghijklmnopqrstuvwxyzABCDEFGH1234567890123456', 'Co', 'Retail', 1, 1)"
+                ), {"em": dup_email})
                 conn.commit()
 
     def test_03_transaction_rollback_and_acid_atomicity(self):
         """Verify transaction rollback leaves database state completely untouched."""
-        initial_stock = None
-        with self.engine.connect() as conn:
-            initial_stock = conn.execute(text("SELECT stock FROM products WHERE id = 1;")).scalar()
-
-        # Simulate a transaction that deducts stock then encounters an error
+        import secrets
+        with self.engine.begin() as conn:
+            uid = int(conn.execute(text(
+                "INSERT INTO users (name, email, password_hash, company, biz_type, is_active, is_verified) "
+                "VALUES ('Synth RB', :em, '$2b$12$abcdefghijklmnopqrstuvwxyzABCDEFGH1234567890123456', 'Co', 'Retail', 1, 1)"
+            ), {"em": f"rb_{secrets.token_hex(4)}@disposable.local"}).lastrowid)
+            type(self).created_user_ids.append(uid)
+            pid = int(conn.execute(text(
+                "INSERT INTO products (user_id, name, sku, category, stock, reorder, price, price_num, status) "
+                "VALUES (:u, 'RB Prod', :sk, 'SaaS', 50, 5, '₹100', 100.00, 'In Stock')"
+            ), {"u": uid, "sk": f"RB-{secrets.token_hex(3)}"}).lastrowid)
+        initial_stock = 50
         try:
             with self.engine.connect() as conn:
                 trans = conn.begin()
-                conn.execute(text("UPDATE products SET stock = stock - 5 WHERE id = 1;"))
-                # Deliberate failure: inserting invalid FK
-                conn.execute(text("INSERT INTO customers (user_id, name) VALUES (999999, 'Fail');"))
+                conn.execute(text("UPDATE products SET stock = stock - 5 WHERE id = :p;"), {"p": pid})
+                conn.execute(text("INSERT INTO customers (user_id, name) VALUES (99999999, 'Fail');"))
                 trans.commit()
         except Exception:
-            # Transaction should have rolled back
             pass
 
         with self.engine.connect() as conn:
-            current_stock = conn.execute(text("SELECT stock FROM products WHERE id = 1;")).scalar()
+            current_stock = conn.execute(text("SELECT stock FROM products WHERE id = :p;"), {"p": pid}).scalar()
             self.assertEqual(initial_stock, current_stock, "Stock must remain unchanged after transaction rollback.")
 
     def test_04_concurrency_and_pool_stability(self):
@@ -248,7 +254,7 @@ class TestCutoverReadiness(unittest.TestCase):
         parity_ok, parity_diff = compare_db_baselines(
             self.pre_baseline,
             post_baseline,
-            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+            ignore_tables=(),
         )
         self.assertTrue(parity_ok, f"Post-test dynamic DB baseline drift detected: {parity_diff}")
         self.assertEqual(post_baseline["integrity"]["orphan_invoice_items"], 0)

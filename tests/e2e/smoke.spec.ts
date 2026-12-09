@@ -59,10 +59,13 @@ test.describe('Playwright Setup & Read-Only Smoke Verification', () => {
       inventory_demand: true,
     });
 
-    // 3. Navigate read-only to the application root and confirm title + React mount.
+    // 3. Navigate read-only to the application root and confirm public LandingPage -> /login flow.
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect(page).toHaveTitle('AI Business Operations Copilot');
     await expect(page.locator('#root')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Welcome back' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Sign In', exact: true }).first().click();
     await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
 
     // 4. Confirm browser console error capture actively intercepts console.error messages.

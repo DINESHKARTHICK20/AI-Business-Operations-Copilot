@@ -7,11 +7,13 @@ import sys
 import math
 import random
 import sqlite3
+import csv
+import io
 import json
 import hashlib
 import hmac
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Dict, Any
 
@@ -247,6 +249,7 @@ def init_db():
         customer_id INTEGER,
         invoice_number TEXT,
         idempotency_key TEXT,
+        idempotency_payload_hash TEXT,
         client TEXT NOT NULL,
         amount TEXT NOT NULL,
         amount_num REAL DEFAULT 0.0,
@@ -258,7 +261,8 @@ def init_db():
         tax REAL DEFAULT 0.0,
         discount REAL DEFAULT 0.0,
         total REAL DEFAULT 0.0,
-        created_at TEXT
+        created_at TEXT,
+        FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT
     )
     """)
 
@@ -282,7 +286,8 @@ def init_db():
         quantity INTEGER NOT NULL,
         unit_price REAL NOT NULL,
         line_total REAL NOT NULL,
-        FOREIGN KEY(invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+        FOREIGN KEY(invoice_id) REFERENCES invoices(id) ON DELETE CASCADE,
+        FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
     )
     """)
 
@@ -366,6 +371,8 @@ def init_db():
         cursor.execute("UPDATE invoices SET invoice_number = id WHERE invoice_number IS NULL")
     if "idempotency_key" not in inv_cols:
         cursor.execute("ALTER TABLE invoices ADD COLUMN idempotency_key TEXT")
+    if "idempotency_payload_hash" not in inv_cols:
+        cursor.execute("ALTER TABLE invoices ADD COLUMN idempotency_payload_hash TEXT")
     if "created_at" not in inv_cols:
         cursor.execute("ALTER TABLE invoices ADD COLUMN created_at TEXT")
 
@@ -511,6 +518,30 @@ def init_db():
         pass
 
 
+    # User Settings Table (DEF-003 persistent per-tenant workspace & UI preferences)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS user_settings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL UNIQUE,
+        website TEXT DEFAULT '',
+        country TEXT DEFAULT 'India',
+        phone TEXT DEFAULT '',
+        job_title TEXT DEFAULT '',
+        theme TEXT DEFAULT 'light',
+        accent_color TEXT DEFAULT '#4f46e5',
+        compact_mode INTEGER DEFAULT 0,
+        notify_inventory_alerts INTEGER DEFAULT 1,
+        notify_invoice_events INTEGER DEFAULT 1,
+        notify_ai_insights INTEGER DEFAULT 1,
+        ai_proactive_insights INTEGER DEFAULT 1,
+        ai_action_suggestions INTEGER DEFAULT 1,
+        default_page_size INTEGER DEFAULT 10,
+        updated_at TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_settings_user_id ON user_settings(user_id)")
+
     # Schema initialized without automatic historical/demo sample seeding.
     # Every newly registered user starts with a clean empty workspace and grows dynamically.
     conn.commit()
@@ -532,7 +563,137 @@ def log_activity(conn, user_id: int, icon: str, text: str, category: str = "gene
         logger.warning("Failed to log activity for user %s: %s", user_id, e)
 
 
+_SETTINGS_ALLOWED_THEMES = {"light", "dark", "system"}
+_SETTINGS_ALLOWED_ACCENTS = {"#4f46e5", "#8b5cf6", "#06b6d4", "#10b981", "#f59e0b", "#ef4444"}
+_SETTINGS_ALLOWED_PAGE_SIZES = {10, 25, 50, 100}
+_SETTINGS_PHONE_RE = re.compile(r"^[0-9+\-() .]{5,30}$")
+_SETTINGS_WEBSITE_RE = re.compile(r"^(?:https?://)?[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(?:/[^\s<>\"']*)?$")
+
+_SETTINGS_EXTENDED_FIELDS = (
+    "website",
+    "country",
+    "phone",
+    "job_title",
+    "theme",
+    "accent_color",
+    "compact_mode",
+    "notify_inventory_alerts",
+    "notify_invoice_events",
+    "notify_ai_insights",
+    "ai_proactive_insights",
+    "ai_action_suggestions",
+    "default_page_size",
+)
+
+
+def _table_exists(cursor, table_name: str) -> bool:
+    """Safely check whether a table exists across MySQL and SQLite without raising errors."""
+    try:
+        if is_mysql_mode():
+            cursor.execute("SHOW TABLES LIKE ?", (table_name,))
+        else:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (table_name,))
+        return cursor.fetchone() is not None
+    except Exception:
+        return False
+
+
+def _default_user_settings(user_row: dict) -> dict:
+    return {
+        "user_id": user_row.get("id"),
+        "name": user_row.get("name") or "",
+        "email": user_row.get("email") or "",
+        "company": user_row.get("company") or "",
+        "biz_type": user_row.get("biz_type") or "Business Operations",
+        "website": "",
+        "country": "India",
+        "phone": "",
+        "job_title": "",
+        "theme": "light",
+        "accent_color": "#4f46e5",
+        "compact_mode": False,
+        "notify_inventory_alerts": True,
+        "notify_invoice_events": True,
+        "notify_ai_insights": True,
+        "ai_proactive_insights": True,
+        "ai_action_suggestions": True,
+        "default_page_size": 10,
+        "updated_at": None,
+    }
+
+
+def _load_user_settings_bundle(cursor, user_id: int) -> Tuple[dict, bool]:
+    """Load merged user + extended settings dict alongside schema readiness flag."""
+    cursor.execute(
+        "SELECT id, name, email, company, biz_type FROM users WHERE id = ?",
+        (user_id,),
+    )
+    u_row = cursor.fetchone()
+    user_dict = dict(u_row) if u_row else {"id": user_id, "name": "", "email": "", "company": "", "biz_type": ""}
+    merged = _default_user_settings(user_dict)
+    schema_ready = _table_exists(cursor, "user_settings")
+    if not schema_ready:
+        return merged, False
+
+    cursor.execute("""
+        SELECT website, country, phone, job_title, theme, accent_color, compact_mode,
+               notify_inventory_alerts, notify_invoice_events, notify_ai_insights,
+               ai_proactive_insights, ai_action_suggestions, default_page_size, updated_at
+        FROM user_settings
+        WHERE user_id = ?
+    """, (user_id,))
+    s_row = cursor.fetchone()
+    if s_row:
+        sd = dict(s_row)
+        merged["website"] = sd.get("website") or ""
+        merged["country"] = sd.get("country") or "India"
+        merged["phone"] = sd.get("phone") or ""
+        merged["job_title"] = sd.get("job_title") or ""
+        raw_theme = str(sd.get("theme") or "light").strip().lower()
+        merged["theme"] = raw_theme if raw_theme in _SETTINGS_ALLOWED_THEMES else "light"
+        raw_accent = str(sd.get("accent_color") or "#4f46e5").strip().lower()
+        merged["accent_color"] = raw_accent if raw_accent in _SETTINGS_ALLOWED_ACCENTS else "#4f46e5"
+        merged["compact_mode"] = bool(sd.get("compact_mode"))
+        merged["notify_inventory_alerts"] = bool(sd.get("notify_inventory_alerts", True))
+        merged["notify_invoice_events"] = bool(sd.get("notify_invoice_events", True))
+        merged["notify_ai_insights"] = bool(sd.get("notify_ai_insights", True))
+        merged["ai_proactive_insights"] = bool(sd.get("ai_proactive_insights", True))
+        merged["ai_action_suggestions"] = bool(sd.get("ai_action_suggestions", True))
+        ps = int(sd.get("default_page_size") or 10)
+        merged["default_page_size"] = ps if ps in _SETTINGS_ALLOWED_PAGE_SIZES else 10
+        merged["updated_at"] = str(sd.get("updated_at")) if sd.get("updated_at") else None
+    return merged, True
+
+
+def _should_emit_notification(conn, user_id: int, notif_type: str) -> bool:
+    """Respect persisted notification preferences when user_settings table is present."""
+    try:
+        cur = conn.cursor()
+        if not _table_exists(cur, "user_settings"):
+            return True
+        cur.execute("""
+            SELECT notify_inventory_alerts, notify_invoice_events, notify_ai_insights
+            FROM user_settings WHERE user_id = ?
+        """, (user_id,))
+        row = cur.fetchone()
+        if not row:
+            return True
+        rd = dict(row)
+        nt = (notif_type or "").strip().lower()
+        if nt == "inventory":
+            return bool(rd.get("notify_inventory_alerts", True))
+        if nt in ("payment", "revenue", "invoice"):
+            return bool(rd.get("notify_invoice_events", True))
+        if nt in ("ai", "customer", "employee"):
+            return bool(rd.get("notify_ai_insights", True))
+        return True
+    except Exception:
+        return True
+
+
 def add_notification(conn, user_id: int, notif_type: str, title: str, desc: str):
+    if not _should_emit_notification(conn, user_id, notif_type):
+        return
     try:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn.execute("""
@@ -575,7 +736,7 @@ class HardenedCORSMiddleware(CORSMiddleware):
 
 app.add_middleware(
     HardenedCORSMiddleware,
-    allow_origins=DEV_DEFAULT_ORIGINS,
+    allow_origins=[] if IS_PRODUCTION else DEV_DEFAULT_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=["Content-Type", "X-CSRF-Token", "X-XSRF-Token", "Authorization", "Accept", "X-Requested-With", "X-Passive-Polling", "X-Admin-Key", "X-Idempotency-Key", "Idempotency-Key"],
@@ -642,15 +803,15 @@ def get_csp_header(request: Request) -> str:
     is_prod = env == "production"
 
     if is_prod:
-        # Strict production CSP: no unsafe-inline or unsafe-eval for scripts
+        # Strict production CSP: no unsafe-inline or unsafe-eval for scripts, no external font CDNs
         allowed_origins = get_allowed_origins()
         connect_extra = " ".join([o for o in allowed_origins if o.startswith("http")])
         connect_src = f"'self' {connect_extra}".strip()
         return (
             "default-src 'self'; "
             "script-src 'self'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self' data:; "
             "img-src 'self' data: blob:; "
             f"connect-src {connect_src}; "
             "object-src 'none'; "
@@ -659,12 +820,12 @@ def get_csp_header(request: Request) -> str:
             "form-action 'self';"
         )
     else:
-        # Development CSP: allows Vite HMR WebSockets and local dev servers
+        # Development CSP: allows Vite HMR WebSockets and local dev servers without external font CDNs
         return (
             "default-src 'self'; "
             "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self' data:; "
             "img-src 'self' data: blob:; "
             "connect-src 'self' ws://localhost:5173 ws://127.0.0.1:5173 http://localhost:5173 http://127.0.0.1:5173 http://localhost:8000 http://127.0.0.1:8000; "
             "object-src 'none'; "
@@ -1252,6 +1413,26 @@ class UserRegisterRequest(BaseModel):
 class UserLoginRequest(BaseModel):
     email: str
     password: Optional[str] = ""
+
+
+class UserSettingsUpdateRequest(BaseModel):
+    section: Optional[str] = Field(default="all", max_length=32)
+    name: Optional[str] = Field(default=None, max_length=120)
+    company: Optional[str] = Field(default=None, max_length=255)
+    biz_type: Optional[str] = Field(default=None, max_length=100)
+    website: Optional[str] = Field(default=None, max_length=255)
+    country: Optional[str] = Field(default=None, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=50)
+    job_title: Optional[str] = Field(default=None, max_length=120)
+    theme: Optional[str] = Field(default=None, max_length=20)
+    accent_color: Optional[str] = Field(default=None, max_length=20)
+    compact_mode: Optional[bool] = None
+    notify_inventory_alerts: Optional[bool] = None
+    notify_invoice_events: Optional[bool] = None
+    notify_ai_insights: Optional[bool] = None
+    ai_proactive_insights: Optional[bool] = None
+    ai_action_suggestions: Optional[bool] = None
+    default_page_size: Optional[int] = None
 
 
 # ============================================================
@@ -2408,6 +2589,199 @@ def get_current_user_me(response: Response, user: dict = Depends(get_authenticat
     }
 
 
+@app.get("/api/settings")
+def get_user_settings(user: dict = Depends(get_authenticated_user)):
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        settings_data, schema_ready = _load_user_settings_bundle(cursor, user["id"])
+        return {
+            **settings_data,
+            "settings_schema_ready": schema_ready,
+            "company_profile_supported": True,
+            "persistence_supported": schema_ready,
+            "migration_notice": (
+                None
+                if schema_ready
+                else "Extended settings storage requires pending database migration (010_user_settings_persistence)."
+            ),
+        }
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.put("/api/settings")
+def update_user_settings(payload: UserSettingsUpdateRequest, user: dict = Depends(get_authenticated_user)):
+    updates = payload.dict(exclude_unset=True)
+    section = str(updates.pop("section", "all") or "all").strip().lower()
+
+    # Validate individual fields strictly before touching the database
+    if "name" in updates:
+        clean_name = (updates["name"] or "").strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Full name cannot be empty.")
+        updates["name"] = clean_name
+
+    if "company" in updates:
+        clean_company = (updates["company"] or "").strip()
+        if not clean_company:
+            raise HTTPException(status_code=422, detail="Company name cannot be empty.")
+        updates["company"] = clean_company
+
+    if "biz_type" in updates:
+        updates["biz_type"] = (updates["biz_type"] or "").strip() or "Business Operations"
+
+    if "website" in updates:
+        clean_site = (updates["website"] or "").strip()
+        if clean_site:
+            lower_site = clean_site.lower()
+            if lower_site.startswith(("javascript:", "data:", "vbscript:")) or not _SETTINGS_WEBSITE_RE.match(clean_site):
+                raise HTTPException(status_code=422, detail="Please enter a valid company website domain or URL (e.g. https://company.com).")
+        updates["website"] = clean_site
+
+    if "country" in updates:
+        clean_country = (updates["country"] or "").strip()
+        if not clean_country:
+            raise HTTPException(status_code=422, detail="Country cannot be empty.")
+        updates["country"] = clean_country
+
+    if "phone" in updates:
+        clean_phone = (updates["phone"] or "").strip()
+        if clean_phone and not _SETTINGS_PHONE_RE.match(clean_phone):
+            raise HTTPException(status_code=422, detail="Please enter a valid phone number (digits, +, spaces, dashes).")
+        updates["phone"] = clean_phone
+
+    if "job_title" in updates:
+        updates["job_title"] = (updates["job_title"] or "").strip()
+
+    if "theme" in updates:
+        clean_theme = (updates["theme"] or "").strip().lower()
+        if clean_theme not in _SETTINGS_ALLOWED_THEMES:
+            raise HTTPException(status_code=422, detail="Invalid theme. Allowed values: light, dark, system.")
+        updates["theme"] = clean_theme
+
+    if "accent_color" in updates:
+        clean_accent = (updates["accent_color"] or "").strip().lower()
+        if clean_accent not in _SETTINGS_ALLOWED_ACCENTS:
+            raise HTTPException(status_code=422, detail="Unsupported accent color selection.")
+        updates["accent_color"] = clean_accent
+
+    if "default_page_size" in updates and updates["default_page_size"] is not None:
+        if int(updates["default_page_size"]) not in _SETTINGS_ALLOWED_PAGE_SIZES:
+            raise HTTPException(status_code=422, detail="Default page size must be 10, 25, 50, or 100.")
+        updates["default_page_size"] = int(updates["default_page_size"])
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        current, schema_ready = _load_user_settings_bundle(cursor, user["id"])
+        touches_extended = any(k in updates for k in _SETTINGS_EXTENDED_FIELDS) or section in (
+            "appearance",
+            "notifications",
+            "ai",
+            "company",
+            "profile",
+        )
+        if not schema_ready and touches_extended:
+            raise HTTPException(
+                status_code=503,
+                detail="Settings cannot be saved yet because required database migration (010_user_settings_persistence) has not been applied.",
+            )
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        next_state = {**current, **updates}
+
+        cursor.execute("""
+            UPDATE users
+            SET name = ?, company = ?, biz_type = ?, updated_at = ?
+            WHERE id = ?
+        """, (
+            next_state["name"],
+            next_state["company"],
+            next_state["biz_type"],
+            now_str,
+            user["id"],
+        ))
+
+        if schema_ready:
+            cursor.execute("SELECT id FROM user_settings WHERE user_id = ?", (user["id"],))
+            existing_settings = cursor.fetchone()
+            vals = (
+                next_state["website"],
+                next_state["country"],
+                next_state["phone"],
+                next_state["job_title"],
+                next_state["theme"],
+                next_state["accent_color"],
+                1 if next_state["compact_mode"] else 0,
+                1 if next_state["notify_inventory_alerts"] else 0,
+                1 if next_state["notify_invoice_events"] else 0,
+                1 if next_state["notify_ai_insights"] else 0,
+                1 if next_state["ai_proactive_insights"] else 0,
+                1 if next_state["ai_action_suggestions"] else 0,
+                int(next_state["default_page_size"]),
+                now_str,
+            )
+            if existing_settings:
+                cursor.execute("""
+                    UPDATE user_settings SET
+                        website = ?, country = ?, phone = ?, job_title = ?, theme = ?, accent_color = ?,
+                        compact_mode = ?, notify_inventory_alerts = ?, notify_invoice_events = ?,
+                        notify_ai_insights = ?, ai_proactive_insights = ?, ai_action_suggestions = ?,
+                        default_page_size = ?, updated_at = ?
+                    WHERE user_id = ?
+                """, (*vals, user["id"]))
+            else:
+                cursor.execute("""
+                    INSERT INTO user_settings (
+                        user_id, website, country, phone, job_title, theme, accent_color,
+                        compact_mode, notify_inventory_alerts, notify_invoice_events,
+                        notify_ai_insights, ai_proactive_insights, ai_action_suggestions,
+                        default_page_size, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (user["id"], *vals))
+
+        log_activity(conn, user["id"], "Settings", "Updated account and workspace settings", "settings", "text-indigo-500")
+        conn.commit()
+
+        saved_bundle, saved_ready = _load_user_settings_bundle(cursor, user["id"])
+        return {
+            "status": "success",
+            **saved_bundle,
+            "settings_schema_ready": saved_ready,
+            "persistence_supported": saved_ready,
+            "user": {
+                "id": user["id"],
+                "name": saved_bundle["name"],
+                "email": saved_bundle["email"],
+                "company": saved_bundle["company"],
+                "biz_type": saved_bundle["biz_type"],
+            },
+        }
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error("Failed updating settings for user_id=%s: %s", user["id"], exc, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to save account settings.")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 @app.post("/api/auth/logout")
 def logout_user(request: Request, response: Response):
     cookie_token = request.cookies.get("session_token")
@@ -2815,21 +3189,80 @@ def update_customer(customer_id: int, update: CustomerUpdate, user: dict = Depen
     return updated
 
 
-@app.delete("/api/customers/{customer_id}")
-def delete_customer(customer_id: int, user: dict = Depends(get_authenticated_user)):
+def _delete_guarded_financial_entity(
+    entity_table: str,
+    entity_id: int,
+    user_id: int,
+    ref_count_sql: str,
+    not_found_detail: str,
+    conflict_detail: str,
+    activity_icon: str,
+    activity_prefix: str,
+    activity_category: str,
+) -> dict:
+    """Safely deletes a customer or product only if unreferenced by invoices/line items (HTTP 409 on link)."""
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM customers WHERE id = ? AND user_id = ?", (customer_id, user["id"]))
-    existing = cursor.fetchone()
-    if not existing:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Customer not found")
+    lock_clause = " FOR UPDATE" if is_mysql_mode() else ""
+    try:
+        if not is_mysql_mode():
+            cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute(
+            f"SELECT id, name FROM {entity_table} WHERE id = ? AND user_id = ?{lock_clause}",
+            (entity_id, user_id),
+        )
+        existing = cursor.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail=not_found_detail)
 
-    cursor.execute("DELETE FROM customers WHERE id = ? AND user_id = ?", (customer_id, user["id"]))
-    log_activity(conn, user["id"], "UserX", f"Removed customer: {existing['name']}", "customer", "text-rose-500")
-    conn.commit()
-    conn.close()
-    return {"status": "success", "deleted_id": customer_id}
+        cursor.execute(ref_count_sql, (user_id, entity_id))
+        ref_count = int((cursor.fetchone() or [0])[0] or 0)
+        if ref_count > 0:
+            raise HTTPException(status_code=409, detail=conflict_detail)
+
+        cursor.execute(f"DELETE FROM {entity_table} WHERE id = ? AND user_id = ?", (entity_id, user_id))
+        log_activity(conn, user_id, activity_icon, f"{activity_prefix}: {existing['name']}", activity_category, "text-rose-500")
+        conn.commit()
+        return {"status": "success", "deleted_id": entity_id}
+    except HTTPException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except sqlite3.IntegrityError:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=409, detail=conflict_detail)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error("Failed deleting %s id=%s: %s", entity_table, entity_id, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to delete record.")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.delete("/api/customers/{customer_id}")
+def delete_customer(customer_id: int, user: dict = Depends(get_authenticated_user)):
+    return _delete_guarded_financial_entity(
+        entity_table="customers",
+        entity_id=customer_id,
+        user_id=user["id"],
+        ref_count_sql="SELECT COUNT(*) FROM invoices WHERE user_id = ? AND customer_id = ?",
+        not_found_detail="Customer not found",
+        conflict_detail="Cannot delete customer because they are linked to existing invoices.",
+        activity_icon="UserX",
+        activity_prefix="Removed customer",
+        activity_category="customer",
+    )
 
 
 @app.post("/api/customers/{customer_id}/churn")
@@ -3322,19 +3755,17 @@ def update_product(product_id: int, prod: ProductUpdate, user: dict = Depends(ge
 
 @app.delete("/api/inventory/{product_id}")
 def delete_product(product_id: int, user: dict = Depends(get_authenticated_user)):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, name FROM products WHERE id = ? AND user_id = ?", (product_id, user["id"]))
-    existing = cursor.fetchone()
-    if not existing:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Product not found")
-
-    cursor.execute("DELETE FROM products WHERE id = ? AND user_id = ?", (product_id, user["id"]))
-    log_activity(conn, user["id"], "Trash2", f"Deleted product: {existing['name']}", "inventory", "text-rose-500")
-    conn.commit()
-    conn.close()
-    return {"status": "success", "deleted_id": product_id}
+    return _delete_guarded_financial_entity(
+        entity_table="products",
+        entity_id=product_id,
+        user_id=user["id"],
+        ref_count_sql="SELECT COUNT(*) FROM invoice_items WHERE user_id = ? AND product_id = ?",
+        not_found_detail="Product not found",
+        conflict_detail="Cannot delete product because it is referenced by existing invoices.",
+        activity_icon="Trash2",
+        activity_prefix="Deleted product",
+        activity_category="inventory",
+    )
 
 
 @app.post("/api/inventory/{product_id}/restock")
@@ -3951,6 +4382,160 @@ def global_search(
     }
 
 
+def _invoices_has_column(cursor, column_name: str) -> bool:
+    """Checks whether a schema column exists on invoices across SQLite and MySQL (008/009 compatibility)."""
+    try:
+        cursor.execute("PRAGMA table_info(invoices)")
+        cols = {str(r[1]).lower() for r in cursor.fetchall()}
+        return column_name.lower() in cols
+    except Exception:
+        return False
+
+
+def _compute_invoice_payload_fingerprint(
+    inv: InvoiceCreate,
+    resolved_customer_id: Optional[int],
+    effective_client: str,
+    norm_status: str,
+    custom_inv_number: Optional[str],
+    tax_dec: Decimal,
+    discount_dec: Decimal,
+    manual_subtotal_dec: Decimal,
+) -> tuple[str, Dict[str, Any]]:
+    """Computes a canonical normalized payload representation and SHA-256 fingerprint for DEF-005."""
+    canonical: Dict[str, Any] = {
+        "customer_id": int(resolved_customer_id) if resolved_customer_id is not None else None,
+        "client": effective_client.strip().lower(),
+        "invoice_number": custom_inv_number or "",
+        "status": norm_status,
+        "tax": f"{_quantize_money(tax_dec):.2f}",
+        "discount": f"{_quantize_money(discount_dec):.2f}",
+        "due": (inv.due or "").strip(),
+        "issued": (inv.issued or "").strip(),
+    }
+    if inv.line_items and len(inv.line_items) > 0:
+        canonical["line_items"] = [
+            {
+                "product_id": int(it.product_id),
+                "quantity": int(it.quantity),
+                "unit_price": (
+                    f"{_quantize_money(_to_decimal(it.unit_price, '0.00')):.2f}"
+                    if it.unit_price is not None
+                    else None
+                ),
+            }
+            for it in inv.line_items
+        ]
+    else:
+        canonical["line_items"] = []
+        canonical["manual_subtotal"] = f"{_quantize_money(manual_subtotal_dec):.2f}"
+        canonical["items"] = (inv.items or "").strip()
+
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest(), canonical
+
+
+def _verify_idempotent_invoice_replay(
+    existing_inv: dict,
+    payload_hash: str,
+    canonical: Dict[str, Any],
+    raw_client_input: str,
+) -> None:
+    """Enforces HTTP 409 Conflict if an idempotency key is reused with a different normalized payload."""
+    conflict_exc = HTTPException(
+        status_code=409,
+        detail="Idempotency key has already been used for a different invoice payload.",
+    )
+    stored_hash = str(existing_inv.get("idempotency_payload_hash") or "").strip()
+    if stored_hash:
+        if not hmac.compare_digest(stored_hash, payload_hash):
+            raise conflict_exc
+        return
+
+    # Legacy pre-009 idempotency record structural comparison
+    existing_cid = existing_inv.get("customer_id")
+    if canonical["customer_id"] is None:
+        raise conflict_exc
+    if existing_cid is not None and int(existing_cid) != int(canonical["customer_id"]):
+        raise conflict_exc
+
+    existing_client = str(existing_inv.get("client") or "").strip().lower()
+    if raw_client_input.strip() and existing_client and raw_client_input.strip().lower() != existing_client:
+        raise conflict_exc
+
+    if canonical["invoice_number"] and str(existing_inv.get("invoice_number") or "").strip() != canonical["invoice_number"]:
+        raise conflict_exc
+
+    if _normalize_invoice_status(existing_inv.get("status")) != canonical["status"]:
+        raise conflict_exc
+
+    if _quantize_money(_to_decimal(existing_inv.get("tax"), "0.00")) != Decimal(canonical["tax"]):
+        raise conflict_exc
+    if _quantize_money(_to_decimal(existing_inv.get("discount"), "0.00")) != Decimal(canonical["discount"]):
+        raise conflict_exc
+
+    if canonical["due"] and str(existing_inv.get("due") or "").strip() != canonical["due"]:
+        raise conflict_exc
+    if canonical["issued"] and str(existing_inv.get("issued") or "").strip() != canonical["issued"]:
+        raise conflict_exc
+
+    stored_items = existing_inv.get("line_items") or []
+    req_items = canonical["line_items"]
+    if req_items:
+        if len(stored_items) != len(req_items):
+            raise conflict_exc
+        for s_it, r_it in zip(stored_items, req_items):
+            if int(s_it.get("product_id") or 0) != int(r_it["product_id"]):
+                raise conflict_exc
+            if int(s_it.get("quantity") or 0) != int(r_it["quantity"]):
+                raise conflict_exc
+            if r_it["unit_price"] is not None:
+                if _quantize_money(_to_decimal(s_it.get("unit_price"), "0.00")) != Decimal(r_it["unit_price"]):
+                    raise conflict_exc
+    else:
+        if len(stored_items) > 0:
+            raise conflict_exc
+        raw_sub = existing_inv.get("subtotal")
+        existing_sub = _quantize_money(
+            _to_decimal(raw_sub if raw_sub is not None and float(raw_sub or 0) > 0 else existing_inv.get("amount_num"), "0.00")
+        )
+        if existing_sub != Decimal(canonical["manual_subtotal"]):
+            raise conflict_exc
+
+
+def _resolve_customer_row(cursor, user_id: int, customer_id: Optional[int], clean_client: str, lock: bool = False) -> Optional[dict]:
+    """Resolves a tenant-owned customer record by customer_id or client name/company."""
+    lock_clause = " FOR UPDATE" if (lock and is_mysql_mode()) else ""
+    if customer_id is not None:
+        cursor.execute(
+            f"SELECT id, name, company, orders, total_spend FROM customers WHERE id = ? AND user_id = ?{lock_clause}",
+            (customer_id, user_id),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+    cursor.execute(
+        f"""
+        SELECT id, name, company, orders, total_spend
+        FROM customers
+        WHERE user_id = ? AND (LOWER(name) = LOWER(?) OR LOWER(company) = LOWER(?)){lock_clause}
+        """,
+        (user_id, clean_client, clean_client),
+    )
+    row = cursor.fetchone()
+    if not row:
+        cursor.execute(
+            f"""
+            SELECT id, name, company, orders, total_spend
+            FROM customers
+            WHERE user_id = ? AND (LOWER(company) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?)){lock_clause}
+            """,
+            (user_id, f"%{clean_client}%", f"%{clean_client}%"),
+        )
+        row = cursor.fetchone()
+    return dict(row) if row else None
+
+
 @app.post("/api/invoices")
 def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(get_authenticated_user)):
     # 0. Strict Pre-DB Input Validation (HTTP 422)
@@ -3968,7 +4553,8 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
     norm_status = _normalize_invoice_status(inv.status)
     custom_inv_number = _validate_invoice_number(inv.invoice_number)
 
-    clean_client = (inv.client or "").strip()
+    raw_client_input = (inv.client or "").strip()
+    clean_client = raw_client_input
     if not inv.customer_id and not clean_client:
         raise HTTPException(status_code=422, detail="Customer ID or client name is required.")
 
@@ -4001,55 +4587,48 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
 
     conn = get_db()
     cursor = conn.cursor()
+    payload_hash: Optional[str] = None
+    canonical_payload: Optional[Dict[str, Any]] = None
 
     try:
-        # 1. Duplicate Submission Protection via Idempotency Key
+        if not is_mysql_mode():
+            cursor.execute("BEGIN IMMEDIATE")
+        # 1. Resolve Customer (locked in MySQL to serialize against linked customer deletion)
+        cust_data = _resolve_customer_row(cursor, user["id"], inv.customer_id, clean_client, lock=True)
+        effective_client = clean_client or ((cust_data.get("company") or cust_data.get("name") or "") if cust_data else "")
+
         if clean_idem:
+            payload_hash, canonical_payload = _compute_invoice_payload_fingerprint(
+                inv,
+                cust_data["id"] if cust_data else None,
+                effective_client,
+                norm_status,
+                custom_inv_number,
+                tax_dec,
+                discount_dec,
+                manual_subtotal_dec,
+            )
             cursor.execute(
                 "SELECT id FROM invoices WHERE user_id = ? AND idempotency_key = ?",
-                (user["id"], clean_idem)
+                (user["id"], clean_idem),
             )
             existing_idem = cursor.fetchone()
             if existing_idem:
                 existing_inv = _fetch_invoice_with_items(cursor, existing_idem[0], user["id"])
                 if existing_inv:
+                    _verify_idempotent_invoice_replay(existing_inv, payload_hash, canonical_payload, raw_client_input)
                     return existing_inv
 
-        # 2. Validate Customer Ownership (rejects cross-tenant customer references)
-        if inv.customer_id is not None:
-            cursor.execute("""
-                SELECT id, name, company, orders, total_spend
-                FROM customers
-                WHERE id = ? AND user_id = ?
-            """, (inv.customer_id, user["id"]))
-            customer = cursor.fetchone()
-            if not customer:
+        if not cust_data:
+            if inv.customer_id is not None:
                 raise HTTPException(status_code=404, detail="Customer not found for this business account.")
-            cust_data = dict(customer)
-            if not clean_client:
-                clean_client = cust_data.get("company") or cust_data.get("name") or ""
-        else:
-            cursor.execute("""
-                SELECT id, name, company, orders, total_spend
-                FROM customers
-                WHERE user_id = ? AND (LOWER(name) = LOWER(?) OR LOWER(company) = LOWER(?))
-            """, (user["id"], clean_client, clean_client))
-            customer = cursor.fetchone()
-            if not customer:
-                cursor.execute("""
-                    SELECT id, name, company, orders, total_spend
-                    FROM customers
-                    WHERE user_id = ? AND (LOWER(company) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?))
-                """, (user["id"], f"%{clean_client}%", f"%{clean_client}%"))
-                customer = cursor.fetchone()
-            if not customer:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Customer '{clean_client}' not found in your business account."
-                )
-            cust_data = dict(customer)
+            raise HTTPException(
+                status_code=404,
+                detail=f"Customer '{clean_client}' not found in your business account.",
+            )
+        clean_client = effective_client
 
-        # 3. Validate & Lock Product Ownership + Stock (Deadlock-safe sorted product_id order)
+        # 2. Validate & Lock Product Ownership + Stock (Deadlock-safe sorted product_id order)
         processed_items = []
         stock_deductions: Dict[int, Dict[str, Any]] = {}
         subtotal_dec = Decimal("0.00")
@@ -4076,6 +4655,19 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
                     )
                 prod_data = dict(prod)
                 if qty_by_product[pid] > prod_data["stock"]:
+                    # Check whether a concurrent request with the same idempotency_key just fulfilled this stock
+                    if clean_idem and payload_hash is not None and canonical_payload is not None:
+                        conn.rollback()
+                        cursor.execute(
+                            "SELECT id FROM invoices WHERE user_id = ? AND idempotency_key = ?",
+                            (user["id"], clean_idem),
+                        )
+                        race_row = cursor.fetchone()
+                        if race_row:
+                            existing_inv = _fetch_invoice_with_items(cursor, race_row[0], user["id"])
+                            if existing_inv:
+                                _verify_idempotent_invoice_replay(existing_inv, payload_hash, canonical_payload, raw_client_input)
+                                return existing_inv
                     raise HTTPException(
                         status_code=422,
                         detail=f"Insufficient stock for '{prod_data['name']}'. Requested {qty_by_product[pid]}, but only {prod_data['stock']} available."
@@ -4117,14 +4709,13 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
             subtotal_dec = manual_subtotal_dec
             item_descriptions.append((inv.items or "").strip() or "General Invoice")
 
-        # 4. Calculate Tax, Discount, Grand Total with Decimal ROUND_HALF_UP
+        # 3. Calculate Tax, Discount, Grand Total with Decimal ROUND_HALF_UP
         tax_amount_dec = _quantize_money(subtotal_dec * (tax_dec / Decimal("100"))) if tax_dec > Decimal("0.00") else Decimal("0.00")
         grand_total_dec = max(Decimal("0.00"), _quantize_money(subtotal_dec + tax_amount_dec - discount_dec))
         subtotal = float(subtotal_dec)
         grand_total = float(grand_total_dec)
 
-        # 5. Server-Controlled Internal ID & Tenant-Safe Concurrency-Safe Invoice Number
-        # Strictly ignore any untrusted client-supplied inv.id or user_id.
+        # 4. Server-Controlled Internal ID & Tenant-Safe Concurrency-Safe Invoice Number
         inv_id = _generate_server_invoice_id()
         inv_number = custom_inv_number if custom_inv_number is not None else _allocate_tenant_invoice_number(cursor, user["id"])
 
@@ -4136,20 +4727,35 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
             formatted_amount = f"₹{int(grand_total_dec):,}"
         items_summary_text = ", ".join(item_descriptions) if item_descriptions else (inv.items or "")
         now_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        has_hash_col = _invoices_has_column(cursor, "idempotency_payload_hash")
 
-        # 6. Atomic Transaction: Insert Invoice Header & Line Items, Deduct Stock, Update Customer
-        cursor.execute("""
-            INSERT INTO invoices (
-                id, user_id, customer_id, invoice_number, idempotency_key,
-                client, amount, amount_num, due, issued, status,
-                items, subtotal, tax, discount, total, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            inv_id, user["id"], cust_data["id"], inv_number, clean_idem,
-            clean_client, formatted_amount, grand_total, due_date, issued_date,
-            norm_status, items_summary_text, subtotal, tax_pct, discount_amount, grand_total, now_utc_str
-        ))
+        # 5. Atomic Transaction: Insert Invoice Header & Line Items, Deduct Stock, Update Customer
+        if has_hash_col:
+            cursor.execute("""
+                INSERT INTO invoices (
+                    id, user_id, customer_id, invoice_number, idempotency_key, idempotency_payload_hash,
+                    client, amount, amount_num, due, issued, status,
+                    items, subtotal, tax, discount, total, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                inv_id, user["id"], cust_data["id"], inv_number, clean_idem, payload_hash,
+                clean_client, formatted_amount, grand_total, due_date, issued_date,
+                norm_status, items_summary_text, subtotal, tax_pct, discount_amount, grand_total, now_utc_str
+            ))
+        else:
+            cursor.execute("""
+                INSERT INTO invoices (
+                    id, user_id, customer_id, invoice_number, idempotency_key,
+                    client, amount, amount_num, due, issued, status,
+                    items, subtotal, tax, discount, total, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                inv_id, user["id"], cust_data["id"], inv_number, clean_idem,
+                clean_client, formatted_amount, grand_total, due_date, issued_date,
+                norm_status, items_summary_text, subtotal, tax_pct, discount_amount, grand_total, now_utc_str
+            ))
 
         for p_item in processed_items:
             cursor.execute("""
@@ -4211,20 +4817,20 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
         except Exception:
             pass
         err_lower = str(ie).lower()
-        # Handle concurrent idempotent replay race cleanly
-        if clean_idem and ("uq_invoices_user_idempotency" in err_lower or "idempotency" in err_lower or "1062" in err_lower or "unique" in err_lower):
-            try:
-                cursor.execute(
-                    "SELECT id FROM invoices WHERE user_id = ? AND idempotency_key = ?",
-                    (user["id"], clean_idem)
-                )
-                existing_idem = cursor.fetchone()
-                if existing_idem:
-                    existing_inv = _fetch_invoice_with_items(cursor, existing_idem[0], user["id"])
-                    if existing_inv:
-                        return existing_inv
-            except Exception:
-                pass
+        # Handle concurrent idempotent replay race vs payload conflict cleanly
+        if clean_idem and payload_hash is not None and canonical_payload is not None and (
+            "uq_invoices_user_idempotency" in err_lower or "idempotency" in err_lower or "1062" in err_lower or "unique" in err_lower
+        ):
+            cursor.execute(
+                "SELECT id FROM invoices WHERE user_id = ? AND idempotency_key = ?",
+                (user["id"], clean_idem)
+            )
+            existing_idem = cursor.fetchone()
+            if existing_idem:
+                existing_inv = _fetch_invoice_with_items(cursor, existing_idem[0], user["id"])
+                if existing_inv:
+                    _verify_idempotent_invoice_replay(existing_inv, payload_hash, canonical_payload, raw_client_input)
+                    return existing_inv
 
         logger.warning("Invoice integrity conflict for user_id=%s: %s", user["id"], type(ie).__name__)
         if any(k in err_lower for k in ("1452", "foreign key")):
@@ -4319,6 +4925,14 @@ def update_invoice_status(invoice_id: str, status_data: InvoiceStatusUpdate, use
         display_num = curr.get("invoice_number") or curr["id"]
 
         cursor.execute("UPDATE invoices SET status = ? WHERE id = ? AND user_id = ?", (norm_status, invoice_id, user["id"]))
+        if norm_status in ("Paid", "Overdue"):
+            add_notification(
+                conn,
+                user["id"],
+                "payment",
+                f"Invoice #{display_num} Marked {norm_status}",
+                f"Invoice #{display_num} for {curr.get('client') or 'Client'} ({curr.get('amount') or ''}) is now {norm_status}.",
+            )
         log_activity(conn, user["id"], "FileText", f"Invoice #{display_num} status updated to {norm_status}", "invoice", "text-indigo-500")
         conn.commit()
 
@@ -4432,9 +5046,50 @@ def mark_notification_read(notif_id: int, user: dict = Depends(get_authenticated
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("UPDATE notifications SET `read` = 1 WHERE id = ? AND user_id = ?", (notif_id, user["id"]))
-        conn.commit()
-        return {"status": "success", "id": notif_id}
+        cursor.execute(
+            "SELECT id, `read` FROM notifications WHERE id = ? AND user_id = ?",
+            (notif_id, user["id"]),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        if not bool(row[1]):
+            cursor.execute(
+                "UPDATE notifications SET `read` = 1 WHERE id = ? AND user_id = ?",
+                (notif_id, user["id"]),
+            )
+            conn.commit()
+        return {"status": "success", "id": notif_id, "read": True}
+    except HTTPException:
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.post("/api/notifications/{notif_id}/unread")
+def mark_notification_unread(notif_id: int, user: dict = Depends(get_authenticated_user)):
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id, `read` FROM notifications WHERE id = ? AND user_id = ?",
+            (notif_id, user["id"]),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        if bool(row[1]):
+            cursor.execute(
+                "UPDATE notifications SET `read` = 0 WHERE id = ? AND user_id = ?",
+                (notif_id, user["id"]),
+            )
+            conn.commit()
+        return {"status": "success", "id": notif_id, "read": False}
+    except HTTPException:
+        raise
     finally:
         try:
             conn.close()
@@ -4447,9 +5102,21 @@ def delete_notification(notif_id: int, user: dict = Depends(get_authenticated_us
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (notif_id, user["id"]))
+        cursor.execute(
+            "SELECT id FROM notifications WHERE id = ? AND user_id = ?",
+            (notif_id, user["id"]),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        cursor.execute(
+            "DELETE FROM notifications WHERE id = ? AND user_id = ?",
+            (notif_id, user["id"]),
+        )
         conn.commit()
         return {"status": "success", "deleted_id": notif_id}
+    except HTTPException:
+        raise
     finally:
         try:
             conn.close()
@@ -4475,6 +5142,36 @@ def clear_all_notifications(user: dict = Depends(get_authenticated_user)):
 # ============================================================
 # 6. SALES ANALYTICS & FORECASTING APIS (REAL DB METRICS)
 # ============================================================
+
+def _parse_record_date(raw_val: Any):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        return raw_val.date()
+    if hasattr(raw_val, "year") and hasattr(raw_val, "month") and hasattr(raw_val, "day"):
+        return raw_val
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%b %d %Y",
+        "%d/%m/%Y",
+        "%m/%d/%Y",
+        "%Y/%m/%d",
+        "%b %Y",
+        "%B %Y",
+    ):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
 
 @app.get("/api/sales/overview")
 def get_sales_overview(user: dict = Depends(get_authenticated_user)):
@@ -4505,42 +5202,39 @@ def get_sales_overview(user: dict = Depends(get_authenticated_user)):
     total_revenue_num = sum(float(inv["amount_num"] or 0.0) for inv in paid_invoices)
     total_orders_count = len(paid_invoices)
     avg_order_value_num = (total_revenue_num / total_orders_count) if total_orders_count > 0 else 0.0
+    current_year = datetime.now().year
 
-    # Parse invoice dates robustly
-    def parse_inv_date(d_str):
-        if not d_str:
-            return None
-        for fmt in ("%b %d, %Y", "%Y-%m-%d", "%b %d %Y", "%d/%m/%Y", "%m/%d/%Y", "%B %d, %Y", "%Y/%m/%d"):
-            try:
-                return datetime.strptime(d_str.strip(), fmt)
-            except ValueError:
-                pass
-        return None
-
-    # Track revenue by month
-    for inv in invoices:
-        if inv["status"] == "Paid":
-            dt = parse_inv_date(inv["issued"])
-            amt = float(inv["amount_num"] or 0.0)
-            if dt:
+    # Track calendar-month revenue strictly for the current calendar year
+    for inv in paid_invoices:
+        dt = _parse_record_date(inv["issued"])
+        amt = float(inv["amount_num"] or 0.0)
+        if dt is not None:
+            if dt.year == current_year:
                 m_label = month_names[dt.month - 1]
                 monthly_rev[m_label] += amt
-            else:
-                issued = inv["issued"] or ""
-                for m in month_names:
-                    if m.lower() in issued.lower():
-                        monthly_rev[m] += amt
-                        break
+        else:
+            issued = inv["issued"] or ""
+            year_match = re.search(r"\b(20\d{2})\b", issued)
+            if year_match and int(year_match.group(1)) != current_year:
+                continue
+            for m in month_names:
+                if m.lower() in issued.lower():
+                    monthly_rev[m] += amt
+                    break
 
-    # Track real expenses by month from expenses table
+    # Track real expenses by month for the current calendar year
     for exp in expenses_rows:
-        dt = parse_inv_date(exp["date"])
+        dt = _parse_record_date(exp["date"])
         amt = float(exp["amount"] or 0.0)
-        if dt:
-            m_label = month_names[dt.month - 1]
-            monthly_exp[m_label] += amt
+        if dt is not None:
+            if dt.year == current_year:
+                m_label = month_names[dt.month - 1]
+                monthly_exp[m_label] += amt
         else:
             date_str = exp["date"] or ""
+            year_match = re.search(r"\b(20\d{2})\b", date_str)
+            if year_match and int(year_match.group(1)) != current_year:
+                continue
             for m in month_names:
                 if m.lower() in date_str.lower():
                     monthly_exp[m] += amt
@@ -4557,7 +5251,7 @@ def get_sales_overview(user: dict = Depends(get_authenticated_user)):
     daily_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     daily_sales = {d: {"sales": 0.0, "orders": 0} for d in daily_names}
     for inv in paid_invoices:
-        dt = parse_inv_date(inv["issued"])
+        dt = _parse_record_date(inv["issued"])
         if dt:
             day_name = daily_names[dt.weekday()]
             daily_sales[day_name]["sales"] += float(inv["amount_num"] or 0.0)
@@ -4573,9 +5267,8 @@ def get_sales_overview(user: dict = Depends(get_authenticated_user)):
     sales_by_date = {}
     orders_by_date = {}
     for inv in paid_invoices:
-        dt = parse_inv_date(inv["issued"])
-        if dt:
-            d_key = dt.date()
+        d_key = _parse_record_date(inv["issued"])
+        if d_key:
             sales_by_date[d_key] = sales_by_date.get(d_key, 0.0) + float(inv["amount_num"] or 0.0)
             orders_by_date[d_key] = orders_by_date.get(d_key, 0) + 1
 
@@ -4647,9 +5340,8 @@ def get_sales_overview(user: dict = Depends(get_authenticated_user)):
     p1_orders, p2_orders = 0, 0
 
     for inv in paid_invoices:
-        dt = parse_inv_date(inv["issued"])
-        if dt:
-            inv_d = dt.date()
+        inv_d = _parse_record_date(inv["issued"])
+        if inv_d:
             if period1_start <= inv_d <= today:
                 p1_rev += float(inv["amount_num"] or 0.0)
                 p1_orders += 1
@@ -5135,6 +5827,14 @@ def get_business_health(user: dict = Depends(get_authenticated_user)):
         return compute_business_health(user["id"])
 
 
+def _format_compact_inr(amount: float) -> str:
+    if amount >= 10000000:
+        return f"₹{(amount / 10000000):.2f}Cr"
+    if amount >= 100000:
+        return f"₹{(amount / 100000):.1f}L"
+    return f"₹{amount:,.0f}" if amount > 0 else "₹0"
+
+
 @app.get("/api/dashboard/stats")
 def get_dashboard_stats(user: dict = Depends(get_authenticated_user)):
     conn = get_db()
@@ -5148,20 +5848,47 @@ def get_dashboard_stats(user: dict = Depends(get_authenticated_user)):
     cursor.execute("SELECT COUNT(*), COALESCE(SUM(amount_num), 0) FROM invoices WHERE user_id = ? AND status = 'Pending'", (user["id"],))
     pending_orders_count, pending_amount = cursor.fetchone()
 
-    # Total Paid Invoices revenue
-    cursor.execute("SELECT COALESCE(SUM(amount_num), 0) FROM invoices WHERE user_id = ? AND status = 'Paid'", (user["id"],))
-    total_paid_revenue = cursor.fetchone()[0]
+    # Calendar-aware Paid revenue (Today & Current Calendar Month — never lifetime sum)
+    cursor.execute(
+        "SELECT COALESCE(amount_num, 0), issued, created_at FROM invoices WHERE user_id = ? AND status = 'Paid'",
+        (user["id"],),
+    )
+    paid_rows = cursor.fetchall()
+    now_dt = datetime.now()
+    today_d = now_dt.date()
+    curr_ym = (now_dt.year, now_dt.month)
+    prev_ym = (now_dt.year - 1, 12) if now_dt.month == 1 else (now_dt.year, now_dt.month - 1)
 
-    # Invoices for today
-    today_str = datetime.now().strftime("%b %d, %Y")
-    today_iso = datetime.now().strftime("%Y-%m-%d")
-    cursor.execute("""
-    SELECT COALESCE(SUM(amount_num), 0) FROM invoices
-    WHERE user_id = ? AND status = 'Paid' AND (issued = ? OR issued = ?)
-    """, (user["id"], today_str, today_iso))
-    today_revenue_num = cursor.fetchone()[0]
+    today_rev_dec = Decimal("0.00")
+    monthly_rev_dec = Decimal("0.00")
+    prev_month_rev_dec = Decimal("0.00")
 
-    monthly_rev_num = total_paid_revenue
+    for raw_amt, raw_issued, raw_created in paid_rows:
+        amt_dec = _quantize_money(_to_decimal(raw_amt, "0.00"))
+        inv_d = _parse_record_date(raw_issued)
+        if inv_d is None and raw_created:
+            inv_d = _parse_record_date(raw_created)
+        if inv_d is None:
+            continue
+        if inv_d == today_d:
+            today_rev_dec += amt_dec
+        ym = (inv_d.year, inv_d.month)
+        if ym == curr_ym:
+            monthly_rev_dec += amt_dec
+        elif ym == prev_ym:
+            prev_month_rev_dec += amt_dec
+
+    today_revenue_num = float(today_rev_dec)
+    monthly_rev_num = float(monthly_rev_dec)
+    prev_month_rev_num = float(prev_month_rev_dec)
+
+    if prev_month_rev_num > 0:
+        pct_change = round(((monthly_rev_num - prev_month_rev_num) / prev_month_rev_num) * 100, 1)
+        monthly_change_str = f"{pct_change:+.1f}%"
+    elif monthly_rev_num > 0:
+        monthly_change_str = "+100%"
+    else:
+        monthly_change_str = "0%"
 
     # Inventory stats
     cursor.execute("SELECT COUNT(*) FROM products WHERE user_id = ?", (user["id"],))
@@ -5185,19 +5912,14 @@ def get_dashboard_stats(user: dict = Depends(get_authenticated_user)):
     overall_health = health_info["overall_score"]
 
     formatted_today = f"₹{today_revenue_num:,.0f}" if today_revenue_num > 0 else "₹0"
-    if monthly_rev_num >= 10000000:
-        formatted_monthly = f"₹{(monthly_rev_num / 10000000):.2f}Cr"
-    elif monthly_rev_num >= 100000:
-        formatted_monthly = f"₹{(monthly_rev_num / 100000):.1f}L"
-    else:
-        formatted_monthly = f"₹{monthly_rev_num:,.0f}" if monthly_rev_num > 0 else "₹0"
+    formatted_monthly = _format_compact_inr(monthly_rev_num)
 
     return {
         "kpis": {
             "today_revenue": formatted_today,
             "today_revenue_change": "0%",
             "monthly_revenue": formatted_monthly,
-            "monthly_revenue_change": "0%",
+            "monthly_revenue_change": monthly_change_str,
             "active_customers": f"{active_customers:,}",
             "active_customers_change": "0%",
             "pending_orders": f"{pending_orders_count}",
@@ -5215,6 +5937,14 @@ def get_dashboard_stats(user: dict = Depends(get_authenticated_user)):
 def get_dashboard_insights(user: dict = Depends(get_authenticated_user)):
     conn = get_db()
     cursor = conn.cursor()
+
+    settings_bundle, _ = _load_user_settings_bundle(cursor, user["id"])
+    if not settings_bundle.get("ai_proactive_insights", True):
+        conn.close()
+        return [{
+            "text": "Proactive AI insights are currently paused in Settings.",
+            "type": "info"
+        }]
 
     cursor.execute("SELECT COUNT(*) FROM customers WHERE user_id = ? AND churn >= 50", (user["id"],))
     high_churn_count = cursor.fetchone()[0]
@@ -5444,6 +6174,22 @@ REPORT_CANONICAL_ALIASES = {
 ALLOWED_REPORT_TYPES = set(REPORT_CANONICAL_ALIASES.keys())
 
 
+REPORT_TITLES = {
+    "financial": "Revenue Report",
+    "customers": "Customer Report",
+    "inventory": "Inventory Report",
+    "employees": "Employee Report",
+    "sales": "Sales Report",
+    "insights": "AI Insights Report",
+    "profit": "Profit Analyzer Report",
+}
+
+REPORT_BOUNDED_CHUNK_SIZE = 500
+REPORT_MAX_SCAN_ROWS = 25000
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_PURE_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+(?:\.\d+)?$")
+
+
 def _parse_iso_filter_date(raw_val: Optional[str], field_name: str):
     if raw_val is None or not str(raw_val).strip():
         return None
@@ -5451,21 +6197,6 @@ def _parse_iso_filter_date(raw_val: Optional[str], field_name: str):
         return datetime.strptime(str(raw_val).strip(), "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=422, detail=f"Invalid {field_name} format. Expected YYYY-MM-DD.")
-
-
-def _parse_record_date(raw_val: Any):
-    if raw_val is None:
-        return None
-    s = str(raw_val).strip()
-    if not s:
-        return None
-    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%b %d, %Y", "%B %d, %Y", "%b %Y", "%B %Y"):
-        try:
-            dt = datetime.strptime(s, fmt)
-            return dt.date()
-        except ValueError:
-            continue
-    return None
 
 
 def _date_in_range(raw_val: Any, start_d, end_d) -> bool:
@@ -5488,13 +6219,445 @@ def _format_inr(amount_dec: Decimal) -> str:
     return f"₹{int(q):,}"
 
 
-@app.get("/api/reports/{report_type}")
-def get_report_data(
-    report_type: str,
-    start_date: Optional[str] = Query(default=None, max_length=20),
-    end_date: Optional[str] = Query(default=None, max_length=20),
-    user: dict = Depends(get_authenticated_user),
+def _sanitize_csv_cell(val: Any) -> str:
+    """Neutralizes spreadsheet formula injection (CWE-1236) while keeping valid negative scalars."""
+    s = "" if val is None else str(val)
+    if s and s[0] in _CSV_FORMULA_PREFIXES:
+        if not (s[0] == "-" and _CSV_PURE_NEGATIVE_NUMBER_RE.match(s.strip())):
+            return "'" + s
+    return s
+
+
+def _build_csv_bytes(headers: List[str], rows: List[List[Any]]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, quoting=csv.QUOTE_ALL)
+    writer.writerow([_sanitize_csv_cell(h) for h in headers])
+    for row in rows:
+        writer.writerow([_sanitize_csv_cell(cell) for cell in row])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def _pdf_safe_text(val: Any) -> str:
+    """Normalizes currency and whitespace into clean Latin-1 text for PyMuPDF Base-14 fonts."""
+    if val is None:
+        return ""
+    s = str(val).replace("₹", "INR ").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+    return s.encode("latin-1", errors="replace").decode("latin-1").strip()
+
+
+def _truncate_to_width(text_val: str, max_chars: int) -> str:
+    if max_chars <= 3 or len(text_val) <= max_chars:
+        return text_val[:max_chars] if max_chars > 0 else ""
+    return text_val[: max_chars - 3] + "..."
+
+
+def _fetch_rows_bounded(
+    cursor,
+    select_sql: str,
+    params: tuple,
+    chunk_size: int = REPORT_BOUNDED_CHUNK_SIZE,
+    max_rows: int = REPORT_MAX_SCAN_ROWS,
 ):
+    """Fetches tenant rows cleanly in bounded chunks to avoid silent fixed-cap truncation."""
+    collected = []
+    offset = 0
+    truncated = False
+    while len(collected) < max_rows:
+        fetch_n = min(chunk_size, max_rows - len(collected))
+        cursor.execute(f"{select_sql} LIMIT ? OFFSET ?", (*params, fetch_n, offset))
+        batch = cursor.fetchall()
+        if not batch:
+            break
+        collected.extend(batch)
+        if len(batch) < fetch_n:
+            break
+        offset += fetch_n
+    else:
+        cursor.execute(f"{select_sql} LIMIT 1 OFFSET ?", (*params, max_rows))
+        if cursor.fetchone() is not None:
+            truncated = True
+    return collected, truncated
+
+
+def _invoice_sort_key(issued_val: Any, created_val: Any, inv_id_val: Any):
+    issued_d = _parse_record_date(issued_val) or date(1900, 1, 1)
+    created_s = str(created_val or "")
+    return (issued_d, created_s, str(inv_id_val or ""))
+
+
+def _build_canonical_report(conn, user_id: int, canonical_type: str, start_d, end_d) -> Dict[str, Any]:
+    cursor = conn.cursor()
+    truncated = False
+
+    if canonical_type == "customers":
+        raw_rows, truncated = _fetch_rows_bounded(
+            cursor,
+            "SELECT name, company, ltv, orders, status, total_spend, joined FROM customers WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        filtered_rows = [r for r in raw_rows if _date_in_range(r[6], start_d, end_d)]
+        cust_rows = [[r[0], r[1], r[2], str(r[3]), r[4]] for r in filtered_rows]
+        active_cust = sum(1 for r in filtered_rows if str(r[4]).strip().lower() == "active")
+        at_risk_cust = sum(1 for r in filtered_rows if str(r[4]).strip().lower() == "at risk")
+        total_spend = sum((_quantize_money(_to_decimal(r[5], "0.00")) for r in filtered_rows), Decimal("0.00"))
+        return {
+            "report_type": canonical_type,
+            "headers": ["Customer", "Company / Segment", "LTV", "Orders", "Status"],
+            "rows": cust_rows,
+            "summary": [
+                {"label": "Total Customers", "value": str(len(filtered_rows))},
+                {"label": "Active Customers", "value": str(active_cust)},
+                {"label": "At Risk", "value": str(at_risk_cust)},
+                {"label": "Total Customer Spend", "value": _format_inr(total_spend)},
+            ],
+            "truncated": truncated,
+        }
+
+    if canonical_type == "inventory":
+        raw_rows, truncated = _fetch_rows_bounded(
+            cursor,
+            "SELECT name, sku, stock, reorder, status, price_num, price FROM products WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        prod_rows = [[r[0], r[1], str(r[2]), str(r[3]), r[4]] for r in raw_rows]
+        low_stock = sum(1 for r in raw_rows if str(r[4]).strip() in ("Low Stock", "Critical", "Out of Stock"))
+        total_units = sum(int(r[2] or 0) for r in raw_rows)
+        catalog_val = sum(
+            (
+                _quantize_money(_to_decimal(_resolve_product_price_num(r[6], r[5]), "0.00") * _to_decimal(r[2], "0"))
+                for r in raw_rows
+            ),
+            Decimal("0.00"),
+        )
+        return {
+            "report_type": canonical_type,
+            "headers": ["Product", "SKU", "Stock", "Reorder Level", "Status"],
+            "rows": prod_rows,
+            "summary": [
+                {"label": "Total SKUs", "value": str(len(raw_rows))},
+                {"label": "Low Stock / Critical", "value": str(low_stock)},
+                {"label": "Total Units on Hand", "value": f"{total_units:,}"},
+                {"label": "Inventory Valuation", "value": _format_inr(catalog_val)},
+            ],
+            "truncated": truncated,
+        }
+
+    if canonical_type == "employees":
+        raw_rows, truncated = _fetch_rows_bounded(
+            cursor,
+            "SELECT name, dept, salary, attendance, performance FROM employees WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        emp_rows = [[r[0], r[1], r[2], f"{r[3]}%", f"{r[4]}%"] for r in raw_rows]
+        cnt = len(raw_rows)
+        avg_att = round(sum(float(r[3] or 0.0) for r in raw_rows) / cnt, 1) if cnt > 0 else 0.0
+        avg_perf = round(sum(float(r[4] or 0.0) for r in raw_rows) / cnt, 1) if cnt > 0 else 0.0
+        return {
+            "report_type": canonical_type,
+            "headers": ["Name", "Department", "Salary", "Attendance", "Performance"],
+            "rows": emp_rows,
+            "summary": [
+                {"label": "Total Employees", "value": str(cnt)},
+                {"label": "Average Attendance", "value": f"{avg_att:g}%"},
+                {"label": "Average Performance", "value": f"{avg_perf:g}%"},
+            ],
+            "truncated": truncated,
+        }
+
+    if canonical_type == "sales":
+        raw_invs, t1 = _fetch_rows_bounded(
+            cursor,
+            "SELECT id, client, amount_num, status, issued, items, created_at FROM invoices WHERE user_id = ? ORDER BY id DESC",
+            (user_id,),
+        )
+        inv_list = [r for r in raw_invs if _date_in_range(r[4], start_d, end_d)]
+        inv_by_id = {r[0]: r for r in inv_list}
+        all_items, t2 = _fetch_rows_bounded(
+            cursor,
+            "SELECT invoice_id, product_name, quantity, line_total FROM invoice_items WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        truncated = t1 or t2
+        items_seen_invoices = set()
+        sales_agg: Dict[str, Dict[str, Any]] = {}
+        for inv_id, prod_name, qty, line_tot in all_items:
+            if inv_id not in inv_by_id:
+                continue
+            items_seen_invoices.add(inv_id)
+            key = str(prod_name or "General Product")
+            entry = sales_agg.setdefault(
+                key,
+                {"units": 0, "orders": set(), "revenue": Decimal("0.00"), "paid": Decimal("0.00")},
+            )
+            entry["units"] += int(qty or 0)
+            entry["orders"].add(inv_id)
+            lt_dec = _quantize_money(_to_decimal(line_tot, "0.00"))
+            entry["revenue"] += lt_dec
+            if str(inv_by_id[inv_id][3] or "").strip().lower() == "paid":
+                entry["paid"] += lt_dec
+        for inv_id, _client, amt_num, status, _issued, items_desc, _created_at in inv_list:
+            if inv_id in items_seen_invoices:
+                continue
+            key = (str(items_desc or "").strip() or "General Invoice")[:60]
+            entry = sales_agg.setdefault(
+                key,
+                {"units": 0, "orders": set(), "revenue": Decimal("0.00"), "paid": Decimal("0.00")},
+            )
+            entry["units"] += 1
+            entry["orders"].add(inv_id)
+            amt_dec = _quantize_money(_to_decimal(amt_num, "0.00"))
+            entry["revenue"] += amt_dec
+            if str(status or "").strip().lower() == "paid":
+                entry["paid"] += amt_dec
+
+        sorted_sales = sorted(sales_agg.items(), key=lambda kv: kv[1]["revenue"], reverse=True)
+        sales_rows = [
+            [
+                name,
+                str(meta["units"]),
+                str(len(meta["orders"])),
+                _format_inr(meta["revenue"]),
+                _format_inr(meta["paid"]),
+            ]
+            for name, meta in sorted_sales
+        ]
+        total_sales_rev = sum((_quantize_money(_to_decimal(r[2], "0.00")) for r in inv_list), Decimal("0.00"))
+        paid_sales_rev = sum(
+            (_quantize_money(_to_decimal(r[2], "0.00")) for r in inv_list if str(r[3] or "").strip().lower() == "paid"),
+            Decimal("0.00"),
+        )
+        total_units_sold = sum(meta["units"] for meta in sales_agg.values())
+        return {
+            "report_type": canonical_type,
+            "headers": ["Product / Service", "Units Sold", "Invoices", "Billed Sales", "Collected"],
+            "rows": sales_rows,
+            "summary": [
+                {"label": "Total Billed Sales", "value": _format_inr(total_sales_rev)},
+                {"label": "Collected Sales", "value": _format_inr(paid_sales_rev)},
+                {"label": "Total Orders", "value": str(len(inv_list))},
+                {"label": "Units Sold", "value": str(total_units_sold)},
+            ],
+            "truncated": truncated,
+        }
+
+    if canonical_type == "insights":
+        health = compute_business_health(user_id, conn=conn)
+        comp_details = health.get("component_details") or {}
+        weights_map = health.get("weights") or {}
+        raw_comps = health.get("components")
+        insight_rows = []
+        if isinstance(comp_details, dict) and comp_details:
+            for key, detail in comp_details.items():
+                if not isinstance(detail, dict):
+                    continue
+                w_val = float(detail.get("weight", weights_map.get(key, 0.0)))
+                w_pct = int(round(w_val * 100)) if w_val <= 1.0 else int(round(w_val))
+                s_val = int(round(float(detail.get("score", 0.0))))
+                insight_rows.append([
+                    key.replace("_", " ").title(),
+                    f"{w_pct}%",
+                    f"{s_val}/100",
+                    str(detail.get("status", "neutral")),
+                    str(detail.get("metric", "")),
+                ])
+        elif isinstance(raw_comps, list) and raw_comps:
+            for c in raw_comps:
+                if not isinstance(c, dict):
+                    continue
+                w_val = float(c.get("weight", 0.0))
+                w_pct = int(round(w_val * 100)) if w_val <= 1.0 else int(round(w_val))
+                s_val = int(round(float(c.get("score", 0.0))))
+                insight_rows.append([
+                    str(c.get("name", c.get("label", ""))),
+                    f"{w_pct}%",
+                    f"{s_val}/100",
+                    str(c.get("status", "")),
+                    str(c.get("metric", c.get("detail", ""))),
+                ])
+        reasons = health.get("reasons") or []
+        top_note = str(reasons[0].get("text", "Workspace ready")) if reasons else "Workspace analyzed"
+        return {
+            "report_type": canonical_type,
+            "headers": ["Operational Dimension", "Weight", "Score", "Status", "Key Insight"],
+            "rows": insight_rows,
+            "summary": [
+                {"label": "Overall Health Score", "value": f"{health.get('overall_score', 0)}/100"},
+                {"label": "Health Level", "value": str(health.get("health_level", "New Workspace"))},
+                {"label": "Dimensions Evaluated", "value": str(len(insight_rows))},
+                {"label": "Primary Insight", "value": top_note[:80]},
+            ],
+            "truncated": False,
+        }
+
+    if canonical_type == "profit":
+        raw_rows, truncated = _fetch_rows_bounded(
+            cursor,
+            "SELECT name, category, buy, sell, qty FROM profit_products WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        p_rows = []
+        tot_rev = Decimal("0.00")
+        tot_cost = Decimal("0.00")
+        for name, cat, buy, sell, qty in raw_rows:
+            b_dec = _to_decimal(buy, "0.00")
+            s_dec = _to_decimal(sell, "0.00")
+            q_dec = _to_decimal(qty, "0")
+            rev_dec = _quantize_money(s_dec * q_dec)
+            cost_dec = _quantize_money(b_dec * q_dec)
+            prof_dec = rev_dec - cost_dec
+            tot_rev += rev_dec
+            tot_cost += cost_dec
+            p_rows.append([name, cat, _format_inr(b_dec), _format_inr(s_dec), str(int(q_dec)), _format_inr(prof_dec)])
+        return {
+            "report_type": canonical_type,
+            "headers": ["Product", "Category", "Buy Cost", "Sell Price", "Qty", "Net Profit"],
+            "rows": p_rows,
+            "summary": [
+                {"label": "Tracked Products", "value": str(len(raw_rows))},
+                {"label": "Total Revenue", "value": _format_inr(tot_rev)},
+                {"label": "Net Profit", "value": _format_inr(tot_rev - tot_cost)},
+            ],
+            "truncated": truncated,
+        }
+
+    # canonical_type == "financial" (Revenue Report)
+    all_invs, truncated = _fetch_rows_bounded(
+        cursor,
+        "SELECT COALESCE(NULLIF(invoice_number, ''), id) AS display_number, client, amount, status, issued, COALESCE(amount_num, 0), created_at, id FROM invoices WHERE user_id = ? ORDER BY id DESC",
+        (user_id,),
+    )
+    filtered_invs = [r for r in all_invs if _date_in_range(r[4], start_d, end_d)]
+    filtered_invs.sort(key=lambda r: _invoice_sort_key(r[4], r[6], r[7]), reverse=True)
+    inv_rows = [[r[0], r[1], r[2], r[3], r[4]] for r in filtered_invs]
+    paid_sum = sum(
+        (_quantize_money(_to_decimal(r[5], "0.00")) for r in filtered_invs if str(r[3] or "").strip().lower() == "paid"),
+        Decimal("0.00"),
+    )
+    billed_sum = sum((_quantize_money(_to_decimal(r[5], "0.00")) for r in filtered_invs), Decimal("0.00"))
+    paid_count = sum(1 for r in filtered_invs if str(r[3] or "").strip().lower() == "paid")
+    return {
+        "report_type": canonical_type,
+        "headers": ["Invoice #", "Client", "Amount", "Status", "Issued Date"],
+        "rows": inv_rows,
+        "summary": [
+            {"label": "Total Invoices", "value": str(len(filtered_invs))},
+            {"label": "Paid Invoices", "value": str(paid_count)},
+            {"label": "Collected Revenue", "value": _format_inr(paid_sum)},
+            {"label": "Total Billed", "value": _format_inr(billed_sum)},
+        ],
+        "truncated": truncated,
+    }
+
+
+def generate_report_pdf_bytes(
+    title: str,
+    company_name: str,
+    headers: List[str],
+    rows: List[List[Any]],
+    summary: List[Dict[str, str]],
+    date_range_label: str = "All Dates",
+) -> bytes:
+    """Renders genuine paginated A4 PDF documents for Reports and Profit Analyzer using PyMuPDF."""
+    doc = pymupdf.open()
+    num_cols = max(1, len(headers))
+    landscape = num_cols >= 6
+    page_w = 841.9 if landscape else 595.3
+    page_h = 595.3 if landscape else 841.9
+    margin_x = 36.0
+    usable_w = page_w - (2 * margin_x)
+    footer_y = page_h - 32.0
+
+    PRIMARY = (0.20, 0.28, 0.60)
+    DARK_TEXT = (0.09, 0.12, 0.18)
+    MUTED_TEXT = (0.42, 0.47, 0.55)
+    BORDER_COLOR = (0.86, 0.89, 0.93)
+    BG_LIGHT = (0.96, 0.97, 1.00)
+    HEADER_BG = (0.93, 0.94, 0.98)
+
+    safe_title = _pdf_safe_text(title or "Business Report")
+    safe_company = _pdf_safe_text(company_name or "AI Business Operations Copilot")
+    safe_date_range = _pdf_safe_text(date_range_label or "All Dates")
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    col_w = usable_w / num_cols
+    max_cell_chars = max(8, int((col_w - 10) / 4.8))
+
+    def _draw_table_header(pg, top_y: float) -> float:
+        pg.draw_rect(pymupdf.Rect(margin_x, top_y, page_w - margin_x, top_y + 22), color=None, fill=HEADER_BG)
+        pg.draw_line(pymupdf.Point(margin_x, top_y + 22), pymupdf.Point(page_w - margin_x, top_y + 22), color=PRIMARY, width=1.0)
+        for ci, h in enumerate(headers):
+            hx = margin_x + ci * col_w + 5
+            pg.insert_text((hx, top_y + 15), _truncate_to_width(_pdf_safe_text(h).upper(), max_cell_chars), fontsize=7.5, fontname="hebo", color=PRIMARY)
+        return top_y + 22
+
+    page = doc.new_page(width=page_w, height=page_h)
+    page.draw_rect(pymupdf.Rect(margin_x, 28, page_w - margin_x, 86), color=None, fill=BG_LIGHT)
+    page.draw_line(pymupdf.Point(margin_x, 86), pymupdf.Point(page_w - margin_x, 86), color=PRIMARY, width=2.0)
+    page.insert_text((margin_x + 12, 50), safe_title, fontsize=15, fontname="hebo", color=PRIMARY)
+    page.insert_text((margin_x + 12, 66), f"{safe_company}  |  Period: {safe_date_range}", fontsize=8.5, fontname="helv", color=MUTED_TEXT)
+    page.insert_text((page_w - margin_x - 165, 50), "AI Business Operations Copilot", fontsize=8.5, fontname="hebo", color=DARK_TEXT)
+    page.insert_text((page_w - margin_x - 165, 66), f"Generated: {generated_at}", fontsize=8, fontname="helv", color=MUTED_TEXT)
+
+    curr_y = 98.0
+    if summary:
+        cards_per_row = min(4, len(summary))
+        card_gap = 8.0
+        card_w = (usable_w - (card_gap * (cards_per_row - 1))) / cards_per_row
+        card_h = 38.0
+        for si, item in enumerate(summary):
+            r_idx = si // cards_per_row
+            c_idx = si % cards_per_row
+            cx = margin_x + c_idx * (card_w + card_gap)
+            cy = curr_y + r_idx * (card_h + 6)
+            page.draw_rect(pymupdf.Rect(cx, cy, cx + card_w, cy + card_h), color=BORDER_COLOR, fill=(0.99, 0.99, 1.0), width=0.7)
+            lbl = _truncate_to_width(_pdf_safe_text(item.get("label", "")), max(12, int((card_w - 14) / 4.4)))
+            val = _truncate_to_width(_pdf_safe_text(item.get("value", "")), max(12, int((card_w - 14) / 5.2)))
+            page.insert_text((cx + 8, cy + 14), lbl, fontsize=7.5, fontname="helv", color=MUTED_TEXT)
+            page.insert_text((cx + 8, cy + 29), val, fontsize=10, fontname="hebo", color=DARK_TEXT)
+        total_card_rows = (len(summary) + cards_per_row - 1) // cards_per_row
+        curr_y += total_card_rows * (card_h + 6) + 8
+
+    curr_y = _draw_table_header(page, curr_y)
+    row_h = 20.0
+
+    if not rows:
+        page.draw_rect(pymupdf.Rect(margin_x, curr_y + 6, page_w - margin_x, curr_y + 42), color=BORDER_COLOR, fill=(0.99, 0.99, 1.0))
+        page.insert_text((margin_x + 14, curr_y + 28), "No records found matching the selected report filters.", fontsize=9, fontname="helv", color=MUTED_TEXT)
+    else:
+        for idx, row in enumerate(rows):
+            if curr_y + row_h > footer_y - 10:
+                page = doc.new_page(width=page_w, height=page_h)
+                page.insert_text((margin_x, 30), f"{safe_title} (Continued)", fontsize=10.5, fontname="hebo", color=PRIMARY)
+                page.draw_line(pymupdf.Point(margin_x, 38), pymupdf.Point(page_w - margin_x, 38), color=BORDER_COLOR, width=1.0)
+                curr_y = _draw_table_header(page, 46.0)
+
+            fill_col = (0.985, 0.988, 1.0) if idx % 2 == 1 else (1.0, 1.0, 1.0)
+            page.draw_rect(pymupdf.Rect(margin_x, curr_y, page_w - margin_x, curr_y + row_h), color=None, fill=fill_col)
+            page.draw_line(pymupdf.Point(margin_x, curr_y + row_h), pymupdf.Point(page_w - margin_x, curr_y + row_h), color=BORDER_COLOR, width=0.5)
+            for ci in range(num_cols):
+                raw_cell = row[ci] if ci < len(row) else ""
+                cell_txt = _truncate_to_width(_pdf_safe_text(raw_cell), max_cell_chars)
+                cx = margin_x + ci * col_w + 5
+                page.insert_text((cx, curr_y + 13.5), cell_txt, fontsize=8, fontname="helv", color=DARK_TEXT)
+            curr_y += row_h
+
+    total_pages = doc.page_count
+    for p_idx in range(total_pages):
+        pg = doc[p_idx]
+        pg.draw_line(pymupdf.Point(margin_x, footer_y - 8), pymupdf.Point(page_w - margin_x, footer_y - 8), color=BORDER_COLOR, width=0.6)
+        pg.insert_text((margin_x, footer_y + 4), f"{safe_company}  |  Confidential Business Report", fontsize=7.5, fontname="helv", color=MUTED_TEXT)
+        pg.insert_text((page_w - margin_x - 65, footer_y + 4), f"Page {p_idx + 1} of {total_pages}", fontsize=7.5, fontname="helv", color=MUTED_TEXT)
+
+    return doc.tobytes()
+
+
+def _validate_and_load_report(
+    report_type: str,
+    start_date: Optional[str],
+    end_date: Optional[str],
+    user: dict,
+) -> tuple[str, Dict[str, Any], str]:
     clean_type = (report_type or "").lower().strip()
     if clean_type not in REPORT_CANONICAL_ALIASES or len(clean_type) > 50:
         raise HTTPException(
@@ -5508,260 +6671,216 @@ def get_report_data(
 
     canonical_type = REPORT_CANONICAL_ALIASES[clean_type]
     report_limiter.check_and_record(user["id"])
+    date_label = (
+        f"{start_date or 'Beginning'} to {end_date or 'Present'}"
+        if (start_date or end_date)
+        else "All Dates"
+    )
     with ConcurrencyGuard(resource_type="report_gen", user_id=user["id"], op_name="report generation"):
         conn = get_db()
         try:
-            cursor = conn.cursor()
-
-            if canonical_type == "customers":
-                cursor.execute(
-                    "SELECT name, company, ltv, orders, status, total_spend, joined FROM customers WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
-                    (user["id"],),
-                )
-                raw_rows = cursor.fetchall()
-                filtered_rows = [r for r in raw_rows if _date_in_range(r[6], start_d, end_d)]
-                cust_rows = [[r[0], r[1], r[2], str(r[3]), r[4]] for r in filtered_rows]
-                active_cust = sum(1 for r in filtered_rows if str(r[4]).strip().lower() == "active")
-                at_risk_cust = sum(1 for r in filtered_rows if str(r[4]).strip().lower() == "at risk")
-                total_spend = sum((_quantize_money(_to_decimal(r[5], "0.00")) for r in filtered_rows), Decimal("0.00"))
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Customer", "Company / Segment", "LTV", "Orders", "Status"],
-                    "rows": cust_rows,
-                    "summary": [
-                        {"label": "Total Customers", "value": str(len(filtered_rows))},
-                        {"label": "Active Customers", "value": str(active_cust)},
-                        {"label": "At Risk", "value": str(at_risk_cust)},
-                        {"label": "Total Customer Spend", "value": _format_inr(total_spend)},
-                    ],
-                }
-            elif canonical_type == "inventory":
-                cursor.execute(
-                    "SELECT name, sku, stock, reorder, status, price_num, price FROM products WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
-                    (user["id"],),
-                )
-                raw_rows = cursor.fetchall()
-                prod_rows = [[r[0], r[1], str(r[2]), str(r[3]), r[4]] for r in raw_rows]
-                low_stock = sum(1 for r in raw_rows if str(r[4]).strip() in ("Low Stock", "Critical", "Out of Stock"))
-                total_units = sum(int(r[2] or 0) for r in raw_rows)
-                catalog_val = sum(
-                    (
-                        _quantize_money(_to_decimal(_resolve_product_price_num(r[6], r[5]), "0.00") * _to_decimal(r[2], "0"))
-                        for r in raw_rows
-                    ),
-                    Decimal("0.00"),
-                )
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Product", "SKU", "Stock", "Reorder Level", "Status"],
-                    "rows": prod_rows,
-                    "summary": [
-                        {"label": "Total SKUs", "value": str(len(raw_rows))},
-                        {"label": "Low Stock / Critical", "value": str(low_stock)},
-                        {"label": "Total Units on Hand", "value": f"{total_units:,}"},
-                        {"label": "Inventory Valuation", "value": _format_inr(catalog_val)},
-                    ],
-                }
-            elif canonical_type == "employees":
-                cursor.execute(
-                    "SELECT name, dept, salary, attendance, performance FROM employees WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
-                    (user["id"],),
-                )
-                raw_rows = cursor.fetchall()
-                emp_rows = [[r[0], r[1], r[2], f"{r[3]}%", f"{r[4]}%"] for r in raw_rows]
-                cnt = len(raw_rows)
-                avg_att = round(sum(float(r[3] or 0.0) for r in raw_rows) / cnt, 1) if cnt > 0 else 0.0
-                avg_perf = round(sum(float(r[4] or 0.0) for r in raw_rows) / cnt, 1) if cnt > 0 else 0.0
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Name", "Department", "Salary", "Attendance", "Performance"],
-                    "rows": emp_rows,
-                    "summary": [
-                        {"label": "Total Employees", "value": str(cnt)},
-                        {"label": "Average Attendance", "value": f"{avg_att:g}%"},
-                        {"label": "Average Performance", "value": f"{avg_perf:g}%"},
-                    ],
-                }
-            elif canonical_type == "sales":
-                cursor.execute(
-                    "SELECT id, client, amount_num, status, issued, items FROM invoices WHERE user_id = ? ORDER BY issued DESC, id DESC LIMIT 1000",
-                    (user["id"],),
-                )
-                inv_list = [r for r in cursor.fetchall() if _date_in_range(r[4], start_d, end_d)]
-                inv_by_id = {r[0]: r for r in inv_list}
-                cursor.execute(
-                    "SELECT invoice_id, product_name, quantity, line_total FROM invoice_items WHERE user_id = ?",
-                    (user["id"],),
-                )
-                all_items = cursor.fetchall()
-                items_seen_invoices = set()
-                sales_agg: Dict[str, Dict[str, Any]] = {}
-                for inv_id, prod_name, qty, line_tot in all_items:
-                    if inv_id not in inv_by_id:
-                        continue
-                    items_seen_invoices.add(inv_id)
-                    key = str(prod_name or "General Product")
-                    entry = sales_agg.setdefault(
-                        key,
-                        {"units": 0, "orders": set(), "revenue": Decimal("0.00"), "paid": Decimal("0.00")},
-                    )
-                    entry["units"] += int(qty or 0)
-                    entry["orders"].add(inv_id)
-                    lt_dec = _quantize_money(_to_decimal(line_tot, "0.00"))
-                    entry["revenue"] += lt_dec
-                    if str(inv_by_id[inv_id][3] or "").strip().lower() == "paid":
-                        entry["paid"] += lt_dec
-                for inv_id, _client, amt_num, status, _issued, items_desc in inv_list:
-                    if inv_id in items_seen_invoices:
-                        continue
-                    key = (str(items_desc or "").strip() or "General Invoice")[:60]
-                    entry = sales_agg.setdefault(
-                        key,
-                        {"units": 0, "orders": set(), "revenue": Decimal("0.00"), "paid": Decimal("0.00")},
-                    )
-                    entry["units"] += 1
-                    entry["orders"].add(inv_id)
-                    amt_dec = _quantize_money(_to_decimal(amt_num, "0.00"))
-                    entry["revenue"] += amt_dec
-                    if str(status or "").strip().lower() == "paid":
-                        entry["paid"] += amt_dec
-
-                sorted_sales = sorted(sales_agg.items(), key=lambda kv: kv[1]["revenue"], reverse=True)
-                sales_rows = [
-                    [
-                        name,
-                        str(meta["units"]),
-                        str(len(meta["orders"])),
-                        _format_inr(meta["revenue"]),
-                        _format_inr(meta["paid"]),
-                    ]
-                    for name, meta in sorted_sales
-                ]
-                total_sales_rev = sum((_quantize_money(_to_decimal(r[2], "0.00")) for r in inv_list), Decimal("0.00"))
-                paid_sales_rev = sum(
-                    (_quantize_money(_to_decimal(r[2], "0.00")) for r in inv_list if str(r[3] or "").strip().lower() == "paid"),
-                    Decimal("0.00"),
-                )
-                total_units_sold = sum(meta["units"] for meta in sales_agg.values())
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Product / Service", "Units Sold", "Invoices", "Billed Sales", "Collected"],
-                    "rows": sales_rows,
-                    "summary": [
-                        {"label": "Total Billed Sales", "value": _format_inr(total_sales_rev)},
-                        {"label": "Collected Sales", "value": _format_inr(paid_sales_rev)},
-                        {"label": "Total Orders", "value": str(len(inv_list))},
-                        {"label": "Units Sold", "value": str(total_units_sold)},
-                    ],
-                }
-            elif canonical_type == "insights":
-                health = compute_business_health(user["id"])
-                comp_details = health.get("component_details") or {}
-                weights_map = health.get("weights") or {}
-                raw_comps = health.get("components")
-                insight_rows = []
-                if isinstance(comp_details, dict) and comp_details:
-                    for key, detail in comp_details.items():
-                        if not isinstance(detail, dict):
-                            continue
-                        w_val = float(detail.get("weight", weights_map.get(key, 0.0)))
-                        w_pct = int(round(w_val * 100)) if w_val <= 1.0 else int(round(w_val))
-                        s_val = int(round(float(detail.get("score", 0.0))))
-                        insight_rows.append([
-                            key.replace("_", " ").title(),
-                            f"{w_pct}%",
-                            f"{s_val}/100",
-                            str(detail.get("status", "neutral")),
-                            str(detail.get("metric", "")),
-                        ])
-                elif isinstance(raw_comps, list) and raw_comps:
-                    for c in raw_comps:
-                        if not isinstance(c, dict):
-                            continue
-                        w_val = float(c.get("weight", 0.0))
-                        w_pct = int(round(w_val * 100)) if w_val <= 1.0 else int(round(w_val))
-                        s_val = int(round(float(c.get("score", 0.0))))
-                        insight_rows.append([
-                            str(c.get("name", c.get("label", ""))),
-                            f"{w_pct}%",
-                            f"{s_val}/100",
-                            str(c.get("status", "")),
-                            str(c.get("metric", c.get("detail", ""))),
-                        ])
-                reasons = health.get("reasons") or []
-                top_note = str(reasons[0].get("text", "Workspace ready")) if reasons else "Workspace analyzed"
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Operational Dimension", "Weight", "Score", "Status", "Key Insight"],
-                    "rows": insight_rows,
-                    "summary": [
-                        {"label": "Overall Health Score", "value": f"{health.get('overall_score', 0)}/100"},
-                        {"label": "Health Level", "value": str(health.get("health_level", "New Workspace"))},
-                        {"label": "Dimensions Evaluated", "value": str(len(insight_rows))},
-                        {"label": "Primary Insight", "value": top_note[:80]},
-                    ],
-                }
-            elif canonical_type == "profit":
-                cursor.execute(
-                    "SELECT name, category, buy, sell, qty FROM profit_products WHERE user_id = ? ORDER BY id ASC LIMIT 1000",
-                    (user["id"],),
-                )
-                raw_rows = cursor.fetchall()
-                p_rows = []
-                tot_rev = Decimal("0.00")
-                tot_cost = Decimal("0.00")
-                for name, cat, buy, sell, qty in raw_rows:
-                    b_dec = _to_decimal(buy, "0.00")
-                    s_dec = _to_decimal(sell, "0.00")
-                    q_dec = _to_decimal(qty, "0")
-                    rev_dec = _quantize_money(s_dec * q_dec)
-                    cost_dec = _quantize_money(b_dec * q_dec)
-                    prof_dec = rev_dec - cost_dec
-                    tot_rev += rev_dec
-                    tot_cost += cost_dec
-                    p_rows.append([name, cat, _format_inr(b_dec), _format_inr(s_dec), str(int(q_dec)), _format_inr(prof_dec)])
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Product", "Category", "Buy Cost", "Sell Price", "Qty", "Net Profit"],
-                    "rows": p_rows,
-                    "summary": [
-                        {"label": "Tracked Products", "value": str(len(raw_rows))},
-                        {"label": "Total Revenue", "value": _format_inr(tot_rev)},
-                        {"label": "Net Profit", "value": _format_inr(tot_rev - tot_cost)},
-                    ],
-                }
-            else:
-                # canonical_type == "financial" (Revenue Report)
-                cursor.execute(
-                    "SELECT id, client, amount, status, issued, COALESCE(amount_num, 0) FROM invoices WHERE user_id = ? ORDER BY issued DESC, id DESC LIMIT 1000",
-                    (user["id"],),
-                )
-                raw_rows = [r for r in cursor.fetchall() if _date_in_range(r[4], start_d, end_d)]
-                inv_rows = [[r[0], r[1], r[2], r[3], r[4]] for r in raw_rows]
-                paid_sum = sum(
-                    (_quantize_money(_to_decimal(r[5], "0.00")) for r in raw_rows if str(r[3] or "").strip().lower() == "paid"),
-                    Decimal("0.00"),
-                )
-                billed_sum = sum((_quantize_money(_to_decimal(r[5], "0.00")) for r in raw_rows), Decimal("0.00"))
-                paid_count = sum(1 for r in raw_rows if str(r[3] or "").strip().lower() == "paid")
-                data = {
-                    "report_type": canonical_type,
-                    "headers": ["Invoice ID", "Client", "Amount", "Status", "Issued Date"],
-                    "rows": inv_rows,
-                    "summary": [
-                        {"label": "Total Invoices", "value": str(len(raw_rows))},
-                        {"label": "Paid Invoices", "value": str(paid_count)},
-                        {"label": "Collected Revenue", "value": _format_inr(paid_sum)},
-                        {"label": "Total Billed", "value": _format_inr(billed_sum)},
-                    ],
-                }
-
-            return data
+            data = _build_canonical_report(conn, user["id"], canonical_type, start_d, end_d)
         finally:
             try:
                 conn.close()
             except Exception:
                 pass
+    return canonical_type, data, date_label
+
+
+@app.get("/api/reports/{report_type}")
+def get_report_data(
+    report_type: str,
+    start_date: Optional[str] = Query(default=None, max_length=20),
+    end_date: Optional[str] = Query(default=None, max_length=20),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=500),
+    user: dict = Depends(get_authenticated_user),
+):
+    canonical_type, data, _ = _validate_and_load_report(report_type, start_date, end_date, user)
+    all_rows = data.get("rows") or []
+    total_rows = len(all_rows)
+    total_pages = max(1, (total_rows + page_size - 1) // page_size)
+    offset = (page - 1) * page_size
+    paged_rows = all_rows[offset : offset + page_size]
+
+    return {
+        "report_type": canonical_type,
+        "headers": data["headers"],
+        "rows": paged_rows,
+        "summary": data["summary"],
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_rows": total_rows,
+            "total_pages": total_pages,
+            "has_next": page < total_pages,
+            "has_prev": page > 1,
+        },
+        "truncated": bool(data.get("truncated", False)),
+    }
+
+
+@app.get("/api/reports/{report_type}/csv")
+def export_report_csv(
+    report_type: str,
+    start_date: Optional[str] = Query(default=None, max_length=20),
+    end_date: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(get_authenticated_user),
+):
+    canonical_type, data, _ = _validate_and_load_report(report_type, start_date, end_date, user)
+    csv_bytes = _build_csv_bytes(data["headers"], data["rows"])
+    title = REPORT_TITLES.get(canonical_type, f"{canonical_type.title()} Report")
+    filename = re.sub(r"[^a-zA-Z0-9_\-]", "_", title) + ".csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/reports/{report_type}/pdf")
+def export_report_pdf(
+    report_type: str,
+    start_date: Optional[str] = Query(default=None, max_length=20),
+    end_date: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(get_authenticated_user),
+):
+    canonical_type, data, date_label = _validate_and_load_report(report_type, start_date, end_date, user)
+    title = REPORT_TITLES.get(canonical_type, f"{canonical_type.title()} Report")
+    company_name = user.get("company") or "AI Business Operations Copilot"
+    pdf_bytes = run_with_execution_timeout(
+        lambda: generate_report_pdf_bytes(title, company_name, data["headers"], data["rows"], data["summary"], date_label),
+        timeout_seconds=15.0,
+        op_name="report PDF export",
+    )
+    filename = re.sub(r"[^a-zA-Z0-9_\-]", "_", title) + ".pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "application/pdf",
+        },
+    )
+
+
+def _compute_profit_export_payload(conn, user_id: int, category: Optional[str], search: Optional[str]) -> Dict[str, Any]:
+    cursor = conn.cursor()
+    raw_rows, _ = _fetch_rows_bounded(
+        cursor,
+        "SELECT name, category, buy, sell, qty FROM profit_products WHERE user_id = ? ORDER BY id ASC",
+        (user_id,),
+    )
+    cat_q = (category or "").strip()
+    search_q = (search or "").strip().lower()
+    rows_out = []
+    tot_rev = Decimal("0.00")
+    tot_cost = Decimal("0.00")
+
+    for name, cat, buy, sell, qty in raw_rows:
+        if cat_q and cat_q.lower() != "all" and str(cat or "").lower() != cat_q.lower():
+            continue
+        if search_q and search_q not in str(name or "").lower() and search_q not in str(cat or "").lower():
+            continue
+        b_dec = _to_decimal(buy, "0.00")
+        s_dec = _to_decimal(sell, "0.00")
+        q_dec = _to_decimal(qty, "0")
+        rev_dec = _quantize_money(s_dec * q_dec)
+        cost_dec = _quantize_money(b_dec * q_dec)
+        prof_dec = rev_dec - cost_dec
+        margin_pct = round(float(prof_dec / rev_dec * Decimal("100")), 1) if rev_dec > Decimal("0.00") else 0.0
+        status_lbl = "High Margin" if margin_pct >= 50 else ("Healthy" if margin_pct >= 25 else "Low Margin")
+        tot_rev += rev_dec
+        tot_cost += cost_dec
+        rows_out.append([
+            name,
+            cat,
+            _format_inr(b_dec),
+            _format_inr(s_dec),
+            str(int(q_dec)),
+            _format_inr(rev_dec),
+            _format_inr(cost_dec),
+            _format_inr(prof_dec),
+            f"{margin_pct:g}%",
+            status_lbl,
+        ])
+
+    tot_profit = tot_rev - tot_cost
+    avg_margin = round(float(tot_profit / tot_rev * Decimal("100")), 1) if tot_rev > Decimal("0.00") else 0.0
+    return {
+        "headers": ["Product", "Category", "Buy Cost", "Sell Price", "Qty", "Revenue", "Total Cost", "Profit", "Margin", "Status"],
+        "rows": rows_out,
+        "summary": [
+            {"label": "Total Revenue", "value": _format_inr(tot_rev)},
+            {"label": "Total Cost", "value": _format_inr(tot_cost)},
+            {"label": "Total Profit", "value": _format_inr(tot_profit)},
+            {"label": "Profit Margin", "value": f"{avg_margin:g}%"},
+        ],
+    }
+
+
+@app.get("/api/profit/pdf")
+def export_profit_pdf(
+    category: Optional[str] = Query(default=None, max_length=100),
+    search: Optional[str] = Query(default=None, max_length=100),
+    user: dict = Depends(get_authenticated_user),
+):
+    report_limiter.check_and_record(user["id"])
+    with ConcurrencyGuard(resource_type="pdf_gen", user_id=user["id"], op_name="Profit Analyzer PDF export"):
+        conn = get_db()
+        try:
+            payload = _compute_profit_export_payload(conn, user["id"], category, search)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    company_name = user.get("company") or "AI Business Operations Copilot"
+    filter_parts = []
+    if category and category.lower() != "all":
+        filter_parts.append(f"Category: {category}")
+    if search and search.strip():
+        filter_parts.append(f"Search: {search.strip()}")
+    period_label = " | ".join(filter_parts) if filter_parts else "All Tracked Products"
+
+    pdf_bytes = run_with_execution_timeout(
+        lambda: generate_report_pdf_bytes("Profit Analyzer Report", company_name, payload["headers"], payload["rows"], payload["summary"], period_label),
+        timeout_seconds=15.0,
+        op_name="Profit PDF export",
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="Profit_Analyzer_Report.pdf"',
+            "Content-Type": "application/pdf",
+        },
+    )
+
+
+@app.get("/api/profit/csv")
+def export_profit_csv(
+    category: Optional[str] = Query(default=None, max_length=100),
+    search: Optional[str] = Query(default=None, max_length=100),
+    user: dict = Depends(get_authenticated_user),
+):
+    report_limiter.check_and_record(user["id"])
+    conn = get_db()
+    try:
+        payload = _compute_profit_export_payload(conn, user["id"], category, search)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    csv_bytes = _build_csv_bytes(payload["headers"], payload["rows"])
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="profit_analysis.csv"'},
+    )
 
 
 @app.get("/api/profit/products")
@@ -5784,6 +6903,19 @@ def generate_action_center_items(user_id: int, conn=None):
         conn = get_db()
         close_after = True
     cursor = conn.cursor()
+
+    settings_bundle, _ = _load_user_settings_bundle(cursor, user_id)
+    if not settings_bundle.get("ai_action_suggestions", True):
+        now_str = datetime.now().strftime("%b %d, %Y, %I:%M %p")
+        if close_after:
+            conn.close()
+        return {
+            "status": "disabled",
+            "summary": {"total": 0, "critical": 0, "high": 0, "medium": 0, "low": 0},
+            "actions": [],
+            "items": [],
+            "last_analyzed": now_str,
+        }
 
     actions = []
 
@@ -5862,12 +6994,13 @@ def generate_action_center_items(user_id: int, conn=None):
             })
 
     # 3. Invoice & Overdue Actions
-    cursor.execute("SELECT id, client, amount, amount_num, due, issued, status FROM invoices WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT id, invoice_number, client, amount, amount_num, due, issued, status FROM invoices WHERE user_id = ?", (user_id,))
     invoices = [dict(r) for r in cursor.fetchall()]
     for inv in invoices:
         i_status = inv.get("status", "Pending")
         amt_num = inv.get("amount_num", 0.0)
         i_id = inv["id"]
+        display_num = inv.get("invoice_number") or i_id
         client = inv["client"]
         due = inv.get("due", "N/A")
 
@@ -5876,8 +7009,8 @@ def generate_action_center_items(user_id: int, conn=None):
                 "id": f"inv-overdue-{i_id}",
                 "priority": "critical",
                 "category": "invoices",
-                "title": f"Overdue Payment: Invoice {i_id} ({client})",
-                "problem": f"Invoice {i_id} for ₹{amt_num:,.0f} is overdue (Due: {due}).",
+                "title": f"Overdue Payment: Invoice #{display_num} ({client})",
+                "problem": f"Invoice #{display_num} for ₹{amt_num:,.0f} is overdue (Due: {due}).",
                 "data_metrics": f"Amount: ₹{amt_num:,.0f} | Due: {due}",
                 "recommendation": "Send a formal payment reminder to accounts payable.",
                 "why_explanation": "Overdue receivables tie up working capital.",
@@ -5965,10 +7098,11 @@ def serve_spa_frontend(full_path: str, request: Request):
     if request.method not in ("GET", "HEAD"):
         raise HTTPException(status_code=404, detail=f"Route not found: /{clean_path}")
 
-    # Check if a static file directly in dist exists (e.g. favicon.ico, logo.svg)
+    # Check if a static file directly in dist exists with strict directory traversal confinement
     if clean_path and DIST_DIR.exists():
-        direct_file = DIST_DIR / clean_path
-        if direct_file.is_file():
+        dist_root = DIST_DIR.resolve()
+        direct_file = (dist_root / clean_path).resolve()
+        if direct_file.is_relative_to(dist_root) and direct_file.is_file():
             return FileResponse(str(direct_file))
 
     # Fallback to SPA index.html for client-side routing

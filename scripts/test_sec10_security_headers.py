@@ -37,12 +37,23 @@ from typing import Dict, Any
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-# Enforce MySQL mode
-os.environ["USE_MYSQL"] = "true"
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_new_rate_limit_keys,
+    reset_test_mysql_tables,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env(verify_live=True, verbose=True)
 
 from starlette.testclient import TestClient
+from backend.database import engine, is_mysql_mode
+assert is_mysql_mode(), "ISOLATION ABORT: Isolated MySQL mode required on bizops_test."
+assert_isolated_engine(engine)
 from backend.ai_backend import (
     app,
     get_allowed_origins,
@@ -54,7 +65,6 @@ from backend.ai_backend import (
 
 # Disposable credentials created/deleted at runtime cleanly (no hardcoded passwords)
 import secrets
-from backend.database import engine
 from sqlalchemy import text
 
 class SEC10VerificationSuite:
@@ -75,19 +85,32 @@ class SEC10VerificationSuite:
             print(f"       Failure Details: {details}")
 
     def run_all(self):
+        assert_isolated_engine(engine)
+        reset_test_mysql_tables(engine)
         print("=" * 70)
         print(" SEC-10: HTTP SECURITY HEADERS, CORS & CSP VERIFICATION SUITE")
         print("=" * 70)
 
+        allowed_origins = get_allowed_origins()
+        test_origin = next(iter(allowed_origins), "http://localhost:5173")
+
         # -------------------------------------------------------------
         # Test 1: Allowed development origin
         # -------------------------------------------------------------
-        res1 = self.client.get("/api/auth/csrf", headers={"Origin": "http://localhost:5173"})
+        res1 = self.client.get("/api/auth/csrf", headers={"Origin": test_origin})
         acao1 = res1.headers.get("access-control-allow-origin")
-        pass1 = (acao1 == "http://localhost:5173")
-        self.record(1, "Allowed development origin (http://localhost:5173)", pass1, {
-            "origin_header": "http://localhost:5173",
-            "access_control_allow_origin": acao1
+        orig_cors_default = os.environ.get("CORS_ALLOWED_ORIGINS", "")
+        try:
+            os.environ["CORS_ALLOWED_ORIGINS"] = ""
+            res1_dev = self.client.get("/api/auth/csrf", headers={"Origin": "http://localhost:5173"})
+            dev_default_ok = (res1_dev.headers.get("access-control-allow-origin") == "http://localhost:5173")
+        finally:
+            os.environ["CORS_ALLOWED_ORIGINS"] = orig_cors_default
+        pass1 = (acao1 == test_origin and dev_default_ok)
+        self.record(1, f"Allowed development origin ({test_origin} & default 5173)", pass1, {
+            "origin_header": test_origin,
+            "access_control_allow_origin": acao1,
+            "dev_default_5173_ok": dev_default_ok
         })
 
         # -------------------------------------------------------------
@@ -154,7 +177,7 @@ class SEC10VerificationSuite:
         # Test 5: CORS preflight requests (OPTIONS)
         # -------------------------------------------------------------
         res5 = self.client.options("/api/customers", headers={
-            "Origin": "http://localhost:5173",
+            "Origin": test_origin,
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "X-CSRF-Token, Content-Type"
         })
@@ -162,7 +185,7 @@ class SEC10VerificationSuite:
         allow_headers = res5.headers.get("access-control-allow-headers", "")
         pass5 = (
             res5.status_code == 200
-            and res5.headers.get("access-control-allow-origin") == "http://localhost:5173"
+            and res5.headers.get("access-control-allow-origin") == test_origin
             and "POST" in allow_methods
             and "x-csrf-token" in allow_headers.lower()
         )
@@ -176,9 +199,9 @@ class SEC10VerificationSuite:
         # -------------------------------------------------------------
         # Test 6: Credentialed cross-origin requests
         # -------------------------------------------------------------
-        res6 = self.client.get("/api/auth/csrf", headers={"Origin": "http://localhost:5173"})
+        res6 = self.client.get("/api/auth/csrf", headers={"Origin": test_origin})
         acac6 = res6.headers.get("access-control-allow-credentials")
-        pass6 = (acac6 == "true" and res6.headers.get("access-control-allow-origin") == "http://localhost:5173")
+        pass6 = (acac6 == "true" and res6.headers.get("access-control-allow-origin") == test_origin)
         self.record(6, "Credentialed cross-origin requests (Access-Control-Allow-Credentials: true)", pass6, {
             "allow_credentials": acac6,
             "allow_origin": res6.headers.get("access-control-allow-origin")
@@ -293,6 +316,7 @@ class SEC10VerificationSuite:
         # Test 14: Production HTTPS and Secure cookies
         # -------------------------------------------------------------
         orig_cookie_sec = os.environ.get("SESSION_COOKIE_SECURE")
+        pre_rate_keys = snapshot_rate_limit_keys(engine)
         try:
             os.environ["ENVIRONMENT"] = "production"
             os.environ["ENABLE_HSTS"] = "true"
@@ -325,7 +349,9 @@ class SEC10VerificationSuite:
                 conn.execute(text("DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
                 conn.execute(text("DELETE FROM business_activities WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
                 conn.execute(text("DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
+                conn.execute(text("DELETE FROM invoice_sequences WHERE user_id IN (SELECT id FROM users WHERE email = :e)"), {"e": disp_email})
                 conn.execute(text("DELETE FROM users WHERE email = :e"), {"e": disp_email})
+            cleanup_new_rate_limit_keys(engine, pre_rate_keys)
 
             pass14 = hsts_ok and secure_cookie
             self.record(14, "Production HTTPS & Secure cookie enforcement (HSTS & Secure cookies)", pass14, {

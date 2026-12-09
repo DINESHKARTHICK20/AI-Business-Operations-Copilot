@@ -56,13 +56,27 @@ from decimal import Decimal
 from typing import Dict, Any, List
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-os.environ["USE_MYSQL"] = "true"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    reset_test_mysql_tables,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env(verify_live=True, verbose=True)
 
 # Dynamic disposable credentials created/purged at runtime (zero hardcoded passwords)
 import secrets
 
 from starlette.testclient import TestClient
+from backend.database import engine, is_mysql_mode
+assert is_mysql_mode(), "ISOLATION ABORT: Isolated MySQL mode required on bizops_test."
+assert_isolated_engine(engine)
 from backend.ai_backend import (
     app,
     get_allowed_origins,
@@ -73,8 +87,8 @@ from backend.ai_backend import (
     DIST_INDEX_FILE,
     DIST_DIR
 )
-from backend.database import engine
 from sqlalchemy import text
+from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
 EDGE_PATHS = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -127,8 +141,12 @@ def generate_self_signed_cert(cert_path: Path, key_path: Path):
 
 class SEC10FinalVerificationSuite:
     def __init__(self):
+        assert_isolated_engine(engine)
+        reset_test_mysql_tables(engine)
         self.results: Dict[str, Dict[str, Any]] = {}
         self.created_test_user_ids: List[int] = []
+        self.pre_rate_keys = snapshot_rate_limit_keys(engine)
+        self.pre_baseline = capture_db_baseline(engine)
 
     def record(self, test_id: str, title: str, passed: bool, details: Dict[str, Any]):
         self.results[test_id] = {
@@ -142,24 +160,9 @@ class SEC10FinalVerificationSuite:
             print(f"       Details: {details}")
 
     def cleanup_disposable_users(self):
-        if not self.created_test_user_ids:
-            return
-        with engine.connect() as conn:
-            with conn.begin():
-                conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
-                for uid in self.created_test_user_ids:
-                    conn.execute(text("DELETE FROM invoice_items WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM invoices WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM products WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM customers WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM employees WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM profit_products WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM business_activities WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM notifications WHERE user_id = :u;"), {"u": uid})
-                    conn.execute(text("DELETE FROM users WHERE id = :u;"), {"u": uid})
-                conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
+        assert_isolated_engine(engine)
+        cleanup_isolated_users(engine, self.created_test_user_ids)
+        cleanup_new_rate_limit_keys(engine, self.pre_rate_keys)
         self.created_test_user_ids.clear()
 
     # =========================================================================
@@ -227,10 +230,12 @@ class SEC10FinalVerificationSuite:
 
         # 1. Start isolated production FastAPI backend on port 8011 serving dist/
         prod_env = os.environ.copy()
+        prod_env["BIZOPS_DISABLE_DOTENV"] = "1"
         prod_env["ENVIRONMENT"] = "production"
         prod_env["SESSION_COOKIE_SECURE"] = "false" # for HTTP local production port
         prod_env["CORS_ALLOWED_ORIGINS"] = "http://127.0.0.1:8011"
         prod_env["USE_MYSQL"] = "true"
+        assert "bizops_staging" not in str(prod_env.get("DATABASE_URL", "")).lower()
 
         prod_server_cmd = [
             sys.executable,
@@ -748,10 +753,12 @@ class SEC10FinalVerificationSuite:
 
         https_port = 8443
         https_env = os.environ.copy()
+        https_env["BIZOPS_DISABLE_DOTENV"] = "1"
         https_env["ENVIRONMENT"] = "production"
         https_env["ENABLE_HSTS"] = "true"
         https_env["SESSION_COOKIE_SECURE"] = "true"
         https_env["USE_MYSQL"] = "true"
+        assert "bizops_staging" not in str(https_env.get("DATABASE_URL", "")).lower()
 
         https_server_cmd = [
             sys.executable,
@@ -948,6 +955,11 @@ class SEC10FinalVerificationSuite:
         self.test_full_regression_suite()
         self.cleanup_disposable_users()
 
+        passed_count = sum(1 for t in self.results.values() if t["status"] == "PASS")
+        total_count = len(self.results)
+        post_baseline = capture_db_baseline(engine)
+        parity_ok, parity_diff = compare_db_baselines(self.pre_baseline, post_baseline, ignore_tables=())
+        self.record("PARITY-01", "Isolated Test DB Clean After Cleanup (Zero Diff)", parity_ok, {"diff": parity_diff})
         passed_count = sum(1 for t in self.results.values() if t["status"] == "PASS")
         total_count = len(self.results)
         print("=" * 70)

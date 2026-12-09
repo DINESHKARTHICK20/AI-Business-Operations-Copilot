@@ -9,6 +9,14 @@ const rootDir = path.resolve(__dirname, '..');
 const args = process.argv.slice(2);
 const cliBin = path.join(rootDir, 'node_modules', '@playwright', 'test', 'cli.js');
 
+for (const key of ['DATABASE_URL', 'MYSQL_URL', 'MYSQL_DATABASE_URL', 'DB_PATH']) {
+  const val = String(process.env[key] || '').trim().toLowerCase();
+  if (val && (val.includes('bizops_staging') || val.includes('root:') || val.includes('bizops_app:'))) {
+    console.error(`ISOLATION ABORT: Refusing unsafe ambient ${key} override.`);
+    process.exit(1);
+  }
+}
+
 const childEnv = {
   ...process.env,
   PLAYWRIGHT_DB_MODE: 'mysql',
