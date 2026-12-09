@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { test, expect } from './fixtures/app-fixtures';
-import { navigateSidebar, registerAndLoginFreshTenant, uniqueId } from './helpers/auth';
+import { extractPdfStreamsText, navigateSidebar, registerAndLoginFreshTenant, uniqueId } from './helpers/auth';
 
 test.describe('Phase 8, 9, 10 & 13 — Employees, Analytics, AI Copilot, Reports, Search & Notifications', () => {
   test('verifies Employees, Business Health, Action Center, AI Copilot, Sales Analytics, Profit Analyzer, Reports, Global Search & Notifications', async ({
@@ -172,7 +172,7 @@ test.describe('Phase 8, 9, 10 & 13 — Employees, Analytics, AI Copilot, Reports
       page.waitForEvent('download'),
       page.getByRole('button', { name: 'Export' }).click(),
     ]);
-    expect(fs.readFileSync((await salesCsv.path())!, 'utf8')).toContain('Day,Sales');
+    expect(fs.readFileSync((await salesCsv.path())!, 'utf8')).toContain('"Day","Sales');
     await expect(page.getByRole('heading', { name: /AI Sales Forecast/ })).toBeVisible();
 
     // ── 6. Profit Analyzer + Charts + Search/Filter + Export CSV ──
@@ -185,6 +185,16 @@ test.describe('Phase 8, 9, 10 & 13 — Employees, Analytics, AI Copilot, Reports
       page.getByRole('button', { name: 'Excel' }).click(),
     ]);
     expect(fs.readFileSync((await profitCsv.path())!, 'utf8')).toContain('"Product","Category"');
+
+    // DEF-011: Profit Analyzer genuine PDF download (%PDF- header, .pdf extension)
+    const [profitPdf] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'PDF', exact: true }).click(),
+    ]);
+    expect(profitPdf.suggestedFilename().toLowerCase()).toMatch(/\.pdf$/);
+    const profitPdfBytes = fs.readFileSync((await profitPdf.path())!);
+    expect(profitPdfBytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    expect(extractPdfStreamsText(profitPdfBytes)).toContain('Profit Analyzer Report');
 
     // ── 7. TopBar Global Search ──
     const globalSearch = page.getByPlaceholder('Search customers, products, invoices...');
@@ -235,7 +245,20 @@ test.describe('Phase 8, 9, 10 & 13 — Employees, Analytics, AI Copilot, Reports
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
     await expect(page.getByRole('cell', { name: 'NairTech Solutions' }).first()).toBeVisible();
 
-    // Verify CSV download + HTML Summary download (honestly labeled as .html) + Report History update
+    // Verify CSV download + genuine PDF download + preserved HTML Summary + pagination footer
+    await expect(page.getByText(/Showing 1–1 of 1/)).toBeVisible();
+    const [repPdf] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'PDF', exact: true }).click(),
+    ]);
+    expect(repPdf.suggestedFilename().toLowerCase()).toMatch(/\.pdf$/);
+    const repPdfBytes = fs.readFileSync((await repPdf.path())!);
+    expect(repPdfBytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    const repPdfText = extractPdfStreamsText(repPdfBytes);
+    expect(repPdfText).toContain('Revenue Report');
+    expect(repPdfText).toContain('INV-ANL-001');
+    await expect(page.getByText('Revenue Report (PDF)').first()).toBeVisible();
+
     const [repCsv] = await Promise.all([
       page.waitForEvent('download'),
       page.getByRole('button', { name: 'Excel' }).click(),
@@ -263,14 +286,21 @@ test.describe('Phase 8, 9, 10 & 13 — Employees, Analytics, AI Copilot, Reports
       await anonCtx.close();
     }
 
-    // ── 9. Notifications Center (Mark all read, dismiss, reload, Clear all) ──
+    // ── 9. Notifications Center (Unread badge sync, Mark all read, Mark unread, Clear all) ──
     await navigateSidebar(page, 'Notifications');
     await expect(page.getByRole('heading', { level: 1, name: 'Notifications' })).toBeVisible();
     await expect(page.getByText('INV-ANL-001').first()).toBeVisible();
+    await expect(page.getByTestId('unread-notif-badge')).toBeVisible();
     await Promise.all([
       page.waitForResponse((r) => r.url().includes('/api/notifications/read-all') && r.status() === 200),
       page.getByRole('button', { name: 'Mark all read' }).click(),
     ]);
+    await expect(page.getByTestId('unread-notif-badge')).toHaveCount(0);
+    await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/unread') && r.status() === 200),
+      page.getByRole('button', { name: 'Mark unread' }).first().click(),
+    ]);
+    await expect(page.getByTestId('unread-notif-badge')).toBeVisible();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('heading', { level: 1, name: 'Notifications' })).toBeVisible();
 

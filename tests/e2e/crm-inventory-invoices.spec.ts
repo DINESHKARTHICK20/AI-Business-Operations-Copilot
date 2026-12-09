@@ -130,8 +130,9 @@ test.describe('Phase 5, 6 & 7 — Customers, Inventory, Invoices, Billing Math, 
 
     // Check Dashboard Low Stock Alerts & Notifications consistency for zero-stock item
     await navigateSidebar(page, 'Dashboard');
-    await expect(page.getByText('Threshold Monitor Probe').first()).toBeVisible();
-    await expect(page.getByText('0/10').first()).toBeVisible();
+    const lowStockCard = page.locator('div.bg-white', { has: page.getByRole('heading', { name: 'Low Stock Alerts' }) });
+    await expect(lowStockCard.getByText('Threshold Monitor Probe')).toBeVisible();
+    await expect(lowStockCard.getByText('0/10')).toBeVisible();
     await navigateSidebar(page, 'Notifications');
     await expect(page.getByText('Out of Stock: Threshold Monitor Probe').first()).toBeVisible();
 
@@ -154,7 +155,8 @@ test.describe('Phase 5, 6 & 7 — Customers, Inventory, Invoices, Billing Math, 
 
     // Dashboard clears Threshold Monitor Probe from Low Stock Alerts once back In Stock
     await navigateSidebar(page, 'Dashboard');
-    await expect(page.getByText('Threshold Monitor Probe')).toHaveCount(0);
+    const lowStockCardAfter = page.locator('div.bg-white', { has: page.getByRole('heading', { name: 'Low Stock Alerts' }) });
+    await expect(lowStockCardAfter.getByText('Threshold Monitor Probe')).toHaveCount(0);
     await navigateSidebar(page, 'Inventory');
     page.once('dialog', (d) => d.accept());
     await page.locator('tr', { hasText: skuThresh }).getByTitle('Delete').click();
@@ -213,7 +215,7 @@ test.describe('Phase 5, 6 & 7 — Customers, Inventory, Invoices, Billing Math, 
 
     await page.getByRole('button', { name: 'Save Invoice & Deduct Stock' }).click();
     await expect(page.getByRole('heading', { name: 'Invoices (1)' })).toBeVisible();
-    await expect(page.getByRole('cell', { name: customInv })).toBeVisible();
+    await expect(page.getByRole('cell', { name: customInv, exact: true })).toBeVisible();
 
     // Verify Inventory stock deducted (20 -> 18, 15 -> 12)
     await navigateSidebar(page, 'Inventory');
@@ -299,6 +301,28 @@ test.describe('Phase 5, 6 & 7 — Customers, Inventory, Invoices, Billing Math, 
     page.once('dialog', (d) => d.accept());
     await page.locator('tr', { hasText: 'INV-DEL-TEST' }).getByTitle('Delete').click();
     await expect(page.getByRole('heading', { name: 'Invoices (2)' })).toBeVisible();
+
+    // DEF-008: Deleting linked customer or product is blocked with HTTP 409 & clear frontend error banner
+    runtimeMonitor.allowExpectedHttpError(/\/api\/(customers|inventory)\/\d+$/, [409]);
+    await navigateSidebar(page, 'Customers');
+    page.once('dialog', (d) => d.accept());
+    const [delCustRes] = await Promise.all([
+      page.waitForResponse((r) => /\/api\/customers\/\d+$/.test(r.url()) && r.request().method() === 'DELETE'),
+      page.locator('tr', { hasText: 'Aarav Mehta' }).getByTitle('Delete').click(),
+    ]);
+    expect(delCustRes.status()).toBe(409);
+    await expect(page.getByRole('alert').getByText(/Cannot delete customer|existing invoices/i)).toBeVisible();
+    await expect(page.locator('tr', { hasText: 'Aarav Mehta' })).toBeVisible();
+
+    await navigateSidebar(page, 'Inventory');
+    page.once('dialog', (d) => d.accept());
+    const [delProdRes] = await Promise.all([
+      page.waitForResponse((r) => /\/api\/inventory\/\d+$/.test(r.url()) && r.request().method() === 'DELETE'),
+      page.locator('tr', { hasText: sku1 }).getByTitle('Delete').click(),
+    ]);
+    expect(delProdRes.status()).toBe(409);
+    await expect(page.getByRole('alert').getByText(/Cannot delete product|existing invoices/i)).toBeVisible();
+    await expect(page.locator('tr', { hasText: sku1 })).toBeVisible();
 
     // ── 4. Dashboard KPI, Charts & Reload Persistence Verification ───────────────
     await navigateSidebar(page, 'Dashboard');

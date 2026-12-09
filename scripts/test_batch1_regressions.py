@@ -49,13 +49,16 @@ if MYSQL_ISOLATED_MODE:
     activate_isolated_mysql_env(verify_live=True, verbose=True)
     READONLY_MYSQL_URL = ""
 else:
-    import backend.security_config  # noqa: F401 - load validated environment secrets first
-    READONLY_MYSQL_URL = (os.environ.get("DATABASE_URL") or os.environ.get("MYSQL_URL") or "").strip()
+    from dotenv import dotenv_values
+    from scripts.isolated_test_env import activate_isolated_sqlite_env
 
-    os.environ["USE_MYSQL"] = "false"
-    os.environ["DB_BACKEND"] = "sqlite"
-    os.environ["DB_PATH"] = str(ISO_DB)
-    os.environ["DATABASE_URL"] = f"sqlite:///{ISO_DB.as_posix()}"
+    _prod_env_path = PROJECT_ROOT / ".env"
+    READONLY_MYSQL_URL = ""
+    if _prod_env_path.exists():
+        _pv = dotenv_values(_prod_env_path)
+        READONLY_MYSQL_URL = str(_pv.get("DATABASE_URL") or _pv.get("MYSQL_URL") or "").strip()
+
+    activate_isolated_sqlite_env(ISO_DB, verbose=False)
 
 import pymupdf
 from sqlalchemy import create_engine, inspect, text

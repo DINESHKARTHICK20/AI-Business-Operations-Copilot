@@ -39,14 +39,17 @@ ISOLATED_TMP_DIR = Path(tempfile.mkdtemp(prefix="bizops_sec15_isolated_"))
 ISOLATED_DB_PATH = (ISOLATED_TMP_DIR / "sec15_isolated_test.db").resolve()
 LIVE_SQLITE_PATH = (PROJECT_ROOT / "backend" / "ai_bizops.db").resolve()
 
-# Capture original DB URL for read-only post-suite audit (never written to by SEC-15 tests)
-import backend.security_config  # noqa: F401 - loads .env before we read DATABASE_URL
-READONLY_MYSQL_URL = (os.environ.get("DATABASE_URL") or os.environ.get("MYSQL_URL") or "").strip()
+from dotenv import dotenv_values
+from scripts.isolated_test_env import activate_isolated_sqlite_env, assert_isolated_sqlite_engine
 
-os.environ["USE_MYSQL"] = "false"
-os.environ["DB_BACKEND"] = "sqlite"
-os.environ["DB_PATH"] = str(ISOLATED_DB_PATH)
-os.environ["DATABASE_URL"] = f"sqlite:///{ISOLATED_DB_PATH.as_posix()}"
+# Read original DB URL read-only without mutating process env before activating isolated SQLite
+_prod_env_path = PROJECT_ROOT / ".env"
+READONLY_MYSQL_URL = ""
+if _prod_env_path.exists():
+    _prod_vals = dotenv_values(_prod_env_path)
+    READONLY_MYSQL_URL = str(_prod_vals.get("DATABASE_URL") or _prod_vals.get("MYSQL_URL") or "").strip()
+
+activate_isolated_sqlite_env(ISOLATED_DB_PATH, verbose=False)
 
 from sqlalchemy import create_engine, inspect, text
 from starlette.testclient import TestClient

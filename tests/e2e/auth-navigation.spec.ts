@@ -18,6 +18,8 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     runtimeMonitor.allowExpectedConsolePattern(/400|409/);
 
     await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+    await page.getByRole('button', { name: 'Sign In', exact: true }).first().click();
     await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
     await page.getByRole('button', { name: 'Create Account' }).click();
     await expect(page.getByRole('heading', { name: 'Create your account' })).toBeVisible();
@@ -108,11 +110,13 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
   test('validates Login errors, generic anti-enumeration messages, password toggle, Remember Me, Forgot Password, and Unicode >72 byte passphrases', async ({
     page,
     request,
+    browserName,
     runtimeMonitor,
   }) => {
     runtimeMonitor.allowExpectedUnauthorized(/\/api\/auth\/login/);
     runtimeMonitor.allowExpectedHttpError(/\/api\/auth\/login/, [401, 429]);
-    runtimeMonitor.allowExpectedConsolePattern(/401|429/);
+    runtimeMonitor.allowExpectedHttpError(/\/api\/customers/, [403]);
+    runtimeMonitor.allowExpectedConsolePattern(/401|403|429/);
 
     const longUnicodePass = `CaféOps🔐_${uniqueId('u')}_${'A'.repeat(68)}!`;
     const user = makeTestUser('loginsec', { password: longUnicodePass });
@@ -146,7 +150,11 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     await page.getByPlaceholder('you@company.com').fill(user.email);
     await passInput.fill(user.password);
     await page.locator('#remember').check();
-    await page.getByRole('button', { name: 'Sign In' }).click();
+    const [loginRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/api/auth/login') && r.request().method() === 'POST'),
+      page.getByRole('button', { name: 'Sign In' }).click(),
+    ]);
+    expect(loginRes.status()).toBe(200);
     await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible({ timeout: 10000 });
 
     const lsDump = await page.evaluate(() => ({ ...localStorage }));
@@ -154,19 +162,55 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     expect(JSON.stringify(lsDump)).not.toContain(user.password);
     expect(lsDump.bizops_session_token).toBeUndefined();
 
-    // Check HttpOnly cookie properties via server response or context cookies
-    const cookies = await page.context().cookies();
-    const sessionCookie = cookies.find((c) => c.name === 'session_token');
+    // Verify raw HTTP Set-Cookie headers across ALL browsers (including WinCairo WebKit where
+    // Playwright's context.cookies() inspector reports SameSite="None" despite SameSite=lax wire header).
+    const setCookieHeaders = (await loginRes.headersArray())
+      .filter((h) => h.name.toLowerCase() === 'set-cookie')
+      .map((h) => h.value);
+    const rawSessionHeader = setCookieHeaders.find((v) => v.startsWith('session_token='));
+    const rawCsrfHeader = setCookieHeaders.find((v) => v.startsWith('csrf_token='));
+    expect(rawSessionHeader).toBeDefined();
+    expect(rawSessionHeader).toMatch(/;\s*HttpOnly/i);
+    expect(rawSessionHeader).toMatch(/;\s*SameSite=lax/i);
+    expect(rawSessionHeader).toMatch(/;\s*Path=\//i);
+    expect(rawCsrfHeader).toBeDefined();
+    expect(rawCsrfHeader).not.toMatch(/;\s*HttpOnly/i);
+    expect(rawCsrfHeader).toMatch(/;\s*SameSite=lax/i);
+
+    const browserCookies = await page.context().cookies();
+    const sessionCookie = browserCookies.find((c) => c.name === 'session_token');
     expect(sessionCookie).toBeDefined();
     expect(sessionCookie?.httpOnly).toBe(true);
-    expect(sessionCookie?.sameSite).toBe('Lax');
-    const csrfCookie = cookies.find((c) => c.name === 'csrf_token');
+    const csrfCookie = browserCookies.find((c) => c.name === 'csrf_token');
     expect(csrfCookie).toBeDefined();
     expect(csrfCookie?.httpOnly).toBe(false);
-    expect(csrfCookie?.sameSite).toBe('Lax');
+
+    // Chromium and Firefox expose parsed SameSite="Lax" cleanly via context.cookies(); WinCairo WebKit
+    // omits SameSite in its libcurl cookie jar inspector so we also assert server-side CSRF rejection below.
+    if (browserName !== 'webkit') {
+      expect(sessionCookie?.sameSite).toBe('Lax');
+      expect(csrfCookie?.sameSite).toBe('Lax');
+    }
+
+    const docCookieStr = await page.evaluate(() => document.cookie);
+    expect(docCookieStr).toContain('csrf_token=');
+    expect(docCookieStr).not.toContain('session_token=');
+
+    // Confirm cookie-authenticated mutation without X-CSRF-Token is strictly rejected (HTTP 403)
+    const missingCsrfStatus = await page.evaluate(async () => {
+      const r = await fetch('/api/customers', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'No CSRF Probe', email: 'nocsrf@example.com' }),
+      });
+      await r.text().catch(() => '');
+      return r.status;
+    });
+    expect(missingCsrfStatus).toBe(403);
 
     await logoutThroughUi(page);
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByPlaceholder('you@company.com')).toHaveValue(user.email);
 
     // Confirm protected backend route rejects unauthenticated access after logout
@@ -204,32 +248,43 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     test.setTimeout(60_000);
     await registerAndLoginFreshTenant(page, 'nav');
 
-    const navChecks: Array<[string, string]> = [
-      ['AI Business Health', 'AI Business Health'],
-      ['AI Action Center', 'AI Action Center'],
-      ['AI Copilot', 'AI Copilot'],
-      ['Sales Analytics', 'Sales Analytics'],
-      ['Inventory', 'Inventory'],
-      ['Customers', 'Customers'],
-      ['Invoices', 'Invoices'],
-      ['Employees', 'Employees'],
-      ['Profit Analyzer', 'Profit Analyzer'],
-      ['Reports', 'Reports'],
-      ['Notifications', 'Notifications'],
-      ['Settings', 'Settings'],
-      ['Profile', 'Profile'],
-      ['Dashboard', 'Dashboard'],
+    const navChecks: Array<[string, string, string]> = [
+      ['AI Business Health', 'AI Business Health', '/business-health'],
+      ['AI Action Center', 'AI Action Center', '/action-center'],
+      ['AI Copilot', 'AI Copilot', '/copilot'],
+      ['Sales Analytics', 'Sales Analytics', '/sales'],
+      ['Inventory', 'Inventory', '/inventory'],
+      ['Customers', 'Customers', '/customers'],
+      ['Invoices', 'Invoices', '/invoices'],
+      ['Employees', 'Employees', '/employees'],
+      ['Profit Analyzer', 'Profit Analyzer', '/profit'],
+      ['Reports', 'Reports', '/reports'],
+      ['Notifications', 'Notifications', '/notifications'],
+      ['Settings', 'Settings', '/settings'],
+      ['Profile', 'Profile', '/profile'],
+      ['Dashboard', 'Dashboard', '/dashboard'],
     ];
 
-    for (const [label, expectedH1] of navChecks) {
+    for (const [label, expectedH1, expectedPath] of navChecks) {
       await navigateSidebar(page, label);
       await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: expectedH1 })).toBeVisible();
+      expect(new URL(page.url()).pathname).toBe(expectedPath);
     }
 
-    // Active page persists across reload
+    // Active page & URL route persist across reload
     await navigateSidebar(page, 'Customers');
     await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/customers');
     await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/customers');
+
+    // Deep link & unknown authenticated route -> 404 Back to Dashboard
+    await page.goto('/nonexistent-e2e-route', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('heading', { level: 2, name: 'Page Not Found' })).toBeVisible();
+    await page.getByRole('button', { name: 'Back to Dashboard' }).click();
+    await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
+    await navigateSidebar(page, 'Customers');
     await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
 
     // Second tab in same authenticated context loads authenticated state and receives multi-tab logout sync
@@ -246,7 +301,7 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
       localStorage.setItem('bizops_active_page', 'dashboard');
       localStorage.setItem('bizops_user', JSON.stringify({ id: 1, name: 'Spoofed', email: 'spoof@test.com' }));
     });
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
 
     runtimeMonitor.assertZeroUnexpectedErrors();
@@ -359,6 +414,95 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     await page.locator('form button').last().click();
     await expect(page.getByRole('heading', { name: 'Product Inventory (1)' })).toBeVisible();
     await expect(page.locator('tr', { hasText: sharedSku }).getByText('In Stock')).toBeVisible();
+
+    runtimeMonitor.assertZeroUnexpectedErrors();
+  });
+
+  test('DEF-010: verifies public LandingPage navigation, history Back/Forward, 404 route, and protected route redirect', async ({
+    page,
+    runtimeMonitor,
+  }) => {
+    test.setTimeout(60_000);
+    const protectedApiHits: string[] = [];
+    page.on('request', (req) => {
+      const u = req.url();
+      if (/\/api\/(customers|inventory|invoices|employees|dashboard|settings)/.test(u)) {
+        protectedApiHits.push(u);
+      }
+    });
+
+    // Unauthenticated root "/" must show LandingPage without calling protected APIs or redirecting to /login
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Welcome back' })).toHaveCount(0);
+    expect(new URL(page.url()).pathname).toBe('/');
+    expect(protectedApiHits).toEqual([]);
+
+    // Anchor navigation & FAQ toggle & interactive Footer modal
+    await page.getByRole('link', { name: 'Features' }).first().click();
+    await expect(page.getByText('Everything you need to run smarter')).toBeVisible();
+    await page.getByRole('button', { name: 'About' }).click();
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+
+    const runAndWaitForAuthFetches = async (action: () => Promise<void>) => {
+      const inflight = new Set<object>();
+      const trackReq = (req: import('@playwright/test').Request) => {
+        if (req.url().includes('/api/auth/csrf') || req.url().includes('/health')) {
+          inflight.add(req);
+        }
+      };
+      const untrackReq = (req: import('@playwright/test').Request) => {
+        inflight.delete(req);
+      };
+      page.on('request', trackReq);
+      page.on('requestfinished', untrackReq);
+      page.on('requestfailed', untrackReq);
+      try {
+        await action();
+        await page.waitForTimeout(50);
+        await expect.poll(() => inflight.size, { timeout: 5000 }).toBe(0);
+      } finally {
+        page.off('request', trackReq);
+        page.off('requestfinished', untrackReq);
+        page.off('requestfailed', untrackReq);
+      }
+    };
+
+    // Sign In -> /login -> Browser Back -> / -> Browser Forward -> /login
+    await runAndWaitForAuthFetches(async () => {
+      await page.getByRole('button', { name: 'Sign In', exact: true }).first().click();
+      await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+      expect(new URL(page.url()).pathname).toBe('/login');
+    });
+    await page.goBack();
+    await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/');
+    await runAndWaitForAuthFetches(async () => {
+      await page.goForward();
+      await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
+      expect(new URL(page.url()).pathname).toBe('/login');
+    });
+
+    // Unknown unauthenticated route displays 404 Back to Home / Sign In
+    await page.goto('/nonexistent-public-page', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('heading', { level: 2, name: 'Page Not Found' })).toBeVisible();
+    await page.getByRole('button', { name: 'Back to Home' }).click();
+    await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+
+    // Register a clean user, then verify unauthenticated /customers triggers guard & restores destination after login
+    const u = makeTestUser('def010');
+    await signUpThroughUi(page, u);
+    await page.goto('/customers', { waitUntil: 'domcontentloaded' });
+    await expect(page.getByText('Please sign in to access your dashboard.')).toBeVisible();
+    expect(protectedApiHits).toEqual([]);
+
+    await page.getByPlaceholder('you@company.com').fill(u.email);
+    await page.getByPlaceholder('Enter your password').fill(u.password);
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible({ timeout: 10000 });
+    expect(new URL(page.url()).pathname).toBe('/customers');
 
     runtimeMonitor.assertZeroUnexpectedErrors();
   });

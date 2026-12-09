@@ -20,14 +20,25 @@ from typing import Dict, Any, List
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-# Enforce MySQL mode for this test execution
-os.environ["USE_MYSQL"] = "true"
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    assert_isolated_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    reset_test_mysql_tables,
+    snapshot_rate_limit_keys,
+)
+
+activate_isolated_mysql_env(verify_live=True, verbose=True)
 
 from starlette.testclient import TestClient
-from backend.ai_backend import app
 from backend.database import engine, is_mysql_mode
+assert is_mysql_mode(), "ISOLATION ABORT: Isolated MySQL mode required on bizops_test."
+assert_isolated_engine(engine)
+from backend.ai_backend import app
 from sqlalchemy import text
 from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 
@@ -37,6 +48,8 @@ logger = logging.getLogger("bizops.fastapi_mysql_test")
 
 class FastAPIMySQLIntegrationSuite:
     def __init__(self):
+        assert_isolated_engine(engine)
+        reset_test_mysql_tables(engine)
         self.client = TestClient(app)
         self.results: Dict[str, Dict[str, Any]] = {}
         self.created_user_ids: List[int] = []
@@ -44,6 +57,7 @@ class FastAPIMySQLIntegrationSuite:
         self.created_product_ids: List[int] = []
         self.created_invoice_ids: List[str] = []
         self.created_employee_ids: List[int] = []
+        self.pre_rate_keys = snapshot_rate_limit_keys(engine)
 
     def record_test(self, test_id: str, title: str, passed: bool, details: Dict[str, Any]):
         self.results[test_id] = {
@@ -55,8 +69,9 @@ class FastAPIMySQLIntegrationSuite:
         logger.info("[%s] %s: %s", status_str, test_id, title)
 
     def cleanup_disposable_test_data(self):
-        """Strictly cleans up all disposable test artifacts to prevent contamination."""
-        logger.info("Cleaning up disposable test artifacts from MySQL staging...")
+        """Strictly cleans up all disposable test artifacts inside bizops_test."""
+        assert_isolated_engine(engine)
+        logger.info("Cleaning up disposable test artifacts from isolated bizops_test...")
         with engine.connect() as conn:
             with conn.begin():
                 conn.execute(text("SET FOREIGN_KEY_CHECKS = 0;"))
@@ -74,20 +89,10 @@ class FastAPIMySQLIntegrationSuite:
                 for e_id in self.created_employee_ids:
                     conn.execute(text("DELETE FROM employees WHERE id = :id;"), {"id": e_id})
 
-                for u_id in self.created_user_ids:
-                    conn.execute(text("DELETE FROM invoice_items WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM invoices WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM products WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM customers WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM employees WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM profit_products WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM user_sessions WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM business_activities WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM notifications WHERE user_id = :uid;"), {"uid": u_id})
-                    conn.execute(text("DELETE FROM users WHERE id = :uid;"), {"uid": u_id})
-
                 conn.execute(text("SET FOREIGN_KEY_CHECKS = 1;"))
+
+        cleanup_isolated_users(engine, self.created_user_ids)
+        cleanup_new_rate_limit_keys(engine, self.pre_rate_keys)
 
         self.created_invoice_ids.clear()
         self.created_product_ids.clear()
@@ -600,7 +605,7 @@ class FastAPIMySQLIntegrationSuite:
         parity_ok, parity_diff = compare_db_baselines(
             pre_baseline,
             post_baseline,
-            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+            ignore_tables=(),
         )
         with engine.connect() as conn:
             u1_act_after = conn.execute(text("SELECT COUNT(*) FROM business_activities WHERE user_id = 1;")).scalar()

@@ -203,14 +203,65 @@ def validate_production_configuration() -> None:
     Execute fail-closed production configuration audit at application startup.
     Checks required secrets, distinct key separation, and safe DB/CORS settings.
     """
-    validate_all_required_secrets()
+    secret_key, rate_limit_salt = validate_all_required_secrets()
+
+    raw_admin = os.environ.get("ADMIN_API_KEY", "").strip()
+    if raw_admin:
+        if hmac.compare_digest(raw_admin.encode("utf-8"), secret_key.encode("utf-8")) or hmac.compare_digest(
+            raw_admin.encode("utf-8"), rate_limit_salt.encode("utf-8")
+        ):
+            if is_production_mode():
+                raise RuntimeError(
+                    "SECURITY CONFIGURATION ERROR: ADMIN_API_KEY must be distinct from SECRET_KEY and RATE_LIMIT_SALT."
+                )
+
     if is_production_mode():
         use_mysql = os.environ.get("USE_MYSQL", "false").strip().lower() in ("true", "1", "yes")
-        if use_mysql and not (
+        allow_prod_sqlite = os.environ.get("ALLOW_PRODUCTION_SQLITE", "").strip().lower() in ("1", "true", "yes")
+        raw_db_url = (
             os.environ.get("DATABASE_URL")
             or os.environ.get("MYSQL_URL")
             or os.environ.get("MYSQL_DATABASE_URL")
-        ):
+            or ""
+        ).strip()
+
+        if use_mysql and not raw_db_url:
             raise RuntimeError(
                 "SECURITY CONFIGURATION ERROR: USE_MYSQL=true in production requires DATABASE_URL or MYSQL_URL."
             )
+        if not use_mysql and not allow_prod_sqlite:
+            raise RuntimeError(
+                "SECURITY CONFIGURATION ERROR: Production startup requires USE_MYSQL=true with configured MySQL DATABASE_URL."
+            )
+        if raw_db_url and any(tok in raw_db_url.lower() for tok in ("<replace", "changeme", "placeholder")):
+            raise RuntimeError(
+                "SECURITY CONFIGURATION ERROR: DATABASE_URL contains a placeholder value in production."
+            )
+
+        raw_cors = os.environ.get("CORS_ALLOWED_ORIGINS", os.environ.get("ALLOWED_ORIGINS", "")).strip()
+        if raw_cors:
+            from urllib.parse import urlparse
+
+            has_non_local_https = False
+            for entry in raw_cors.split(","):
+                origin = entry.strip()
+                if not origin:
+                    continue
+                if origin == "*" or origin.lower() == "null":
+                    raise RuntimeError(
+                        "SECURITY CONFIGURATION ERROR: Wildcard '*' and 'null' CORS origins are forbidden in production."
+                    )
+                parsed = urlparse(origin)
+                host = (parsed.hostname or "").lower()
+                is_loopback = host in ("localhost", "127.0.0.1", "::1")
+                if parsed.scheme == "http" and not is_loopback:
+                    raise RuntimeError(
+                        f"SECURITY CONFIGURATION ERROR: Non-HTTPS CORS origin '{origin}' is forbidden in production."
+                    )
+                if parsed.scheme == "https" and not is_loopback:
+                    has_non_local_https = True
+
+            if has_non_local_https and os.environ.get("SESSION_COOKIE_SECURE", "").strip().lower() in ("false", "0", "no"):
+                raise RuntimeError(
+                    "SECURITY CONFIGURATION ERROR: SESSION_COOKIE_SECURE=false is forbidden for non-local HTTPS production origins."
+                )

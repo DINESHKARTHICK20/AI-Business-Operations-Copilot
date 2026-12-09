@@ -24,7 +24,7 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import pymysql
 from dotenv import dotenv_values
@@ -32,6 +32,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 DEFAULT_TEST_ENV_FILE = PROJECT_ROOT / ".env.test.local"
 EXPECTED_TEST_DB = "bizops_test"
 EXPECTED_TEST_USER = "bizops_test_app"
@@ -54,17 +56,33 @@ CLEANUP_TABLE_ORDER: Tuple[str, ...] = (
     "rate_limits",
     "concurrency_leases",
     "legacy_orphans_archive",
+    "user_settings",
     "users",
 )
 
 
-def _validate_test_url(raw_url: str) -> Tuple[str, str, str, int]:
+def _normalize_url_password(raw_url: str) -> str:
+    """Safely normalize URL password encoding for special characters without importing backend.database."""
     url = (raw_url or "").strip()
+    if url.startswith("mysql://"):
+        url = "mysql+pymysql://" + url[len("mysql://"):]
+    if url.count("@") > 1 and "://" in url:
+        scheme_and_rest, host_part = url.rsplit("@", 1)
+        scheme, creds = scheme_and_rest.split("://", 1)
+        if ":" in creds:
+            user, pw = creds.split(":", 1)
+            encoded_pw = quote(unquote(pw), safe="")
+            url = f"{scheme}://{user}:{encoded_pw}@{host_part}"
+    return url
+
+
+def _validate_test_url(raw_url: str) -> Tuple[str, str, str, int]:
+    url = _normalize_url_password(raw_url)
     if not url or not url.startswith("mysql"):
         raise RuntimeError("ISOLATION ABORT: Missing or non-MySQL DATABASE_URL in .env.test.local.")
 
     parsed = urlparse(url)
-    user = (parsed.username or "").strip()
+    user = unquote(parsed.username or "").strip()
     host = (parsed.hostname or "").strip().lower()
     port = int(parsed.port or 3306)
     db_name = parsed.path.lstrip("/").strip()
@@ -79,6 +97,43 @@ def _validate_test_url(raw_url: str) -> Tuple[str, str, str, int]:
         raise RuntimeError("ISOLATION ABORT: Forbidden staging identifier found in test DATABASE_URL.")
 
     return url, user, db_name, port
+
+
+def assert_no_unsafe_env_overrides(expected_mode: str = "mysql") -> None:
+    """
+    Fail closed BEFORE loading config files or backend modules if process environment
+    carries unsafe staging, root, bizops_app, or mismatched DB overrides.
+    """
+    if os.environ.get("BIZOPS_ALLOW_ACTIVE_DB", "").strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError("ISOLATION ABORT: Active database override forbidden for mutation tests.")
+
+    mode = (expected_mode or "mysql").strip().lower()
+    active_sqlite = (PROJECT_ROOT / "backend" / "ai_bizops.db").resolve()
+    raw_db_path = (os.environ.get("DB_PATH") or "").strip()
+    if raw_db_path:
+        resolved_path = Path(raw_db_path).resolve()
+        if resolved_path == active_sqlite or "bizops_staging" in str(resolved_path).lower():
+            raise RuntimeError(f"ISOLATION ABORT: Unsafe DB_PATH override detected ({resolved_path.name}).")
+
+    for var_name in ("DATABASE_URL", "MYSQL_URL", "MYSQL_DATABASE_URL"):
+        raw_val = (os.environ.get(var_name) or "").strip()
+        if not raw_val:
+            continue
+        lowered = raw_val.lower()
+        if "bizops_staging" in lowered:
+            raise RuntimeError(f"ISOLATION ABORT: Unsafe staging override in {var_name}.")
+        if mode == "sqlite":
+            if lowered.startswith("mysql") or lowered.startswith("postgres"):
+                raise RuntimeError(f"ISOLATION ABORT: Unsafe non-SQLite {var_name} override in SQLite test mode.")
+            if raw_val.startswith("sqlite:///"):
+                sq_target = Path(raw_val[len("sqlite:///"):]).resolve()
+                if sq_target == active_sqlite:
+                    raise RuntimeError("ISOLATION ABORT: Refusing active backend/ai_bizops.db override.")
+        else:
+            try:
+                _validate_test_url(raw_val)
+            except RuntimeError as exc:
+                raise RuntimeError(f"ISOLATION ABORT: Unsafe environment override in {var_name}: {exc}") from exc
 
 
 def verify_mysql_isolation_live(database_url: str) -> Dict[str, object]:
@@ -141,7 +196,7 @@ def verify_mysql_isolation_live(database_url: str) -> Dict[str, object]:
 
 
 def activate_isolated_mysql_env(
-    env_file: Path = DEFAULT_TEST_ENV_FILE,
+    env_file: Optional[Path] = None,
     verify_live: bool = True,
     verbose: bool = True,
 ) -> Dict[str, object]:
@@ -149,12 +204,18 @@ def activate_isolated_mysql_env(
     Configures os.environ strictly from .env.test.local before backend modules are imported.
     Never loads application .env and always aborts on any isolation uncertainty.
     """
-    if not env_file.exists():
+    assert_no_unsafe_env_overrides("mysql")
+
+    env_override = os.environ.get("BIZOPS_TEST_ENV_FILE", "").strip()
+    target_env = Path(env_override).resolve() if (env_file is None and env_override) else (env_file or DEFAULT_TEST_ENV_FILE)
+    if target_env.name == ".env":
+        raise RuntimeError("ISOLATION ABORT: Refusing application .env for destructive tests.")
+    if not target_env.exists():
         raise RuntimeError(
-            f"ISOLATION ABORT: Missing {env_file}. Run '.venv\\Scripts\\python.exe scripts\\configure_test_mysql.py' first."
+            f"ISOLATION ABORT: Missing {target_env}. Run '.venv\\Scripts\\python.exe scripts\\configure_test_mysql.py' first."
         )
 
-    vals = dotenv_values(env_file)
+    vals = dotenv_values(target_env)
     db_url = str(vals.get("DATABASE_URL") or "").strip()
     url, user, db_name, port = _validate_test_url(db_url)
 
@@ -179,7 +240,7 @@ def activate_isolated_mysql_env(
         "database": db_name,
         "user": user,
         "port": port,
-        "env_file": env_file.name,
+        "env_file": target_env.name,
     }
     if verify_live:
         info = verify_mysql_isolation_live(url)
@@ -187,9 +248,57 @@ def activate_isolated_mysql_env(
     if verbose:
         print(
             f"[isolation] Isolated MySQL verified: db={info.get('database')} "
-            f"user={user} staging_access=DENIED (env={env_file.name})"
+            f"user={user} staging_access=DENIED (env={target_env.name})"
         )
     return info
+
+
+def activate_isolated_sqlite_env(sqlite_path: Path, verbose: bool = False) -> Path:
+    """
+    Configures os.environ for an ephemeral isolated SQLite DB before backend modules are imported.
+    Refuses active backend/ai_bizops.db, staging URLs, and .env fallback.
+    """
+    assert_no_unsafe_env_overrides("sqlite")
+    resolved = Path(sqlite_path).resolve()
+    active_sqlite = (PROJECT_ROOT / "backend" / "ai_bizops.db").resolve()
+    if resolved == active_sqlite or "bizops_staging" in str(resolved).lower():
+        raise RuntimeError(f"ISOLATION ABORT: Refusing non-isolated SQLite target {resolved}")
+
+    for k in ("MYSQL_URL", "MYSQL_DATABASE_URL"):
+        os.environ.pop(k, None)
+
+    os.environ["BIZOPS_DISABLE_DOTENV"] = "1"
+    os.environ["ENVIRONMENT"] = "development"
+    os.environ["USE_MYSQL"] = "false"
+    os.environ["DB_BACKEND"] = "sqlite"
+    os.environ["DB_PATH"] = str(resolved)
+    os.environ["DATABASE_URL"] = f"sqlite:///{resolved.as_posix()}"
+    if not os.environ.get("SECRET_KEY"):
+        os.environ["SECRET_KEY"] = secrets.token_urlsafe(48)
+    if not os.environ.get("RATE_LIMIT_SALT"):
+        os.environ["RATE_LIMIT_SALT"] = secrets.token_urlsafe(48)
+    if not os.environ.get("ADMIN_API_KEY"):
+        os.environ["ADMIN_API_KEY"] = secrets.token_urlsafe(48)
+
+    if verbose:
+        print(f"[isolation] Isolated SQLite verified: path={resolved}")
+    return resolved
+
+
+def assert_isolated_sqlite_engine(engine: Engine, expected_path: Path) -> Path:
+    """Runtime guard ensuring SQLAlchemy engine points strictly to expected temporary SQLite file."""
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError(f"ISOLATION ABORT: Expected sqlite dialect, got {engine.dialect.name}")
+    expected = Path(expected_path).resolve()
+    active_sqlite = (PROJECT_ROOT / "backend" / "ai_bizops.db").resolve()
+    if expected == active_sqlite:
+        raise RuntimeError("ISOLATION ABORT: Refusing live backend/ai_bizops.db engine.")
+    with engine.connect() as conn:
+        rows = conn.execute(text("PRAGMA database_list;")).fetchall()
+        main_file = next((str(r[2]) for r in rows if str(r[1]) == "main"), "")
+    if Path(main_file).resolve() != expected:
+        raise RuntimeError(f"ISOLATION ABORT: Connected SQLite '{main_file}' != '{expected}'.")
+    return expected
 
 
 def assert_isolated_engine(engine: Engine) -> str:
@@ -320,6 +429,7 @@ def cleanup_isolated_users(engine: Engine, user_ids: Iterable[int]) -> None:
                 "profit_products",
                 "expenses",
                 "concurrency_leases",
+                "user_settings",
             ):
                 conn.execute(text(f"DELETE FROM `{tbl}` WHERE user_id = :uid"), {"uid": uid})
             conn.execute(text("DELETE FROM `users` WHERE id = :uid"), {"uid": uid})
@@ -404,3 +514,57 @@ def isolated_frontend_server(frontend_port: int = 5182, backend_port: int = 8104
                 proc.kill()
             except Exception:
                 pass
+
+
+def reset_test_rate_limit_bucket(db_mode: str = "mysql", sqlite_path: Optional[str] = None) -> None:
+    """Clears ONLY the dedicated test rate_limits table (never active bizops_staging or backend/ai_bizops.db)."""
+    mode = (db_mode or "mysql").strip().lower()
+    if mode == "sqlite":
+        import sqlite3
+        default_sqlite = PROJECT_ROOT / "test-results" / ".isolated-db" / "playwright_e2e_test.db"
+        target = Path(sqlite_path or os.environ.get("PLAYWRIGHT_DB_PATH") or default_sqlite).resolve()
+        isolated_root = (PROJECT_ROOT / "test-results").resolve()
+        forbidden_active = (PROJECT_ROOT / "backend" / "ai_bizops.db").resolve()
+        if target == forbidden_active or "bizops_staging" in str(target).lower():
+            raise RuntimeError(f"ISOLATION ABORT: Refusing non-isolated SQLite target {target}")
+        if not str(target).lower().startswith(str(isolated_root).lower() + os.sep):
+            raise RuntimeError(f"ISOLATION ABORT: SQLite target must live under test-results/: {target}")
+        if not target.exists():
+            return
+        conn = sqlite3.connect(str(target), timeout=15.0)
+        try:
+            tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rate_limits'").fetchone()
+            if tbl:
+                conn.execute("DELETE FROM rate_limits")
+                conn.commit()
+        finally:
+            conn.close()
+        return
+
+    activate_isolated_mysql_env(verify_live=True, verbose=False)
+    import backend.database as db
+    if db.mysql_engine is None:
+        raise RuntimeError("ISOLATION ABORT: mysql_engine unavailable in isolated MySQL mode.")
+    assert_isolated_engine(db.mysql_engine)
+    reset_test_mysql_tables(db.mysql_engine, tables=("rate_limits",))
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Isolated test environment guard and bucket reset")
+    parser.add_argument("--verify", action="store_true", help="Verify isolated MySQL DB and bizops_staging access denial")
+    parser.add_argument("--reset-test-rate-limits", action="store_true", help="Clear test rate_limits table inside isolated test DB only")
+    parser.add_argument("--mode", default="mysql", choices=["mysql", "sqlite"], help="Target isolated DB backend")
+    parser.add_argument("--db-path", default=None, help="Isolated SQLite path inside test-results/")
+    args = parser.parse_args()
+
+    if args.verify:
+        info = activate_isolated_mysql_env(verify_live=True, verbose=False)
+        print(json.dumps({"verified": True, "database": info.get("database"), "staging_denied": info.get("staging_denied")}))
+    if args.reset_test_rate_limits:
+        reset_test_rate_limit_bucket(db_mode=args.mode, sqlite_path=args.db_path)
+        print(json.dumps({"reset_rate_limits": True, "mode": args.mode}))
+    if not args.verify and not args.reset_test_rate_limits:
+        parser.print_help()

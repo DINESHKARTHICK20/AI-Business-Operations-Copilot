@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test as base, expect, type ConsoleMessage, type Request, type Response } from '@playwright/test';
 
 export interface CapturedConsoleError {
@@ -30,7 +33,52 @@ function matchesPattern(value: string, patterns: Array<RegExp | string>): boolea
   );
 }
 
-export const test = base.extend<{ runtimeMonitor: AppRuntimeMonitor }>({
+function findVenvPython(rootDir: string): string {
+  const candidates = [
+    path.join(rootDir, '.venv', 'Scripts', 'python.exe'),
+    path.join(rootDir, '.venv', 'bin', 'python'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+export const test = base.extend<
+  { runtimeMonitor: AppRuntimeMonitor },
+  { _projectRateLimitIsolation: void }
+>({
+  _projectRateLimitIsolation: [
+    async ({}, use, workerInfo) => {
+      // Clear ONLY the isolated test rate_limits bucket once per independent browser project worker
+      // so multi-browser runs (chromium -> firefox -> webkit) do not hit cumulative 127.0.0.1 signup quotas
+      // while preserving 100% active rate-limiting enforcement inside each browser suite.
+      const dbMode = (process.env.PLAYWRIGHT_DB_MODE || 'sqlite').toLowerCase();
+      if (process.env.PLAYWRIGHT_ALLOW_LIVE_READONLY !== '1') {
+        const rootDir = process.cwd();
+        const py = findVenvPython(rootDir);
+        const args = [
+          path.join(rootDir, 'scripts', 'isolated_test_env.py'),
+          '--reset-test-rate-limits',
+          '--mode',
+          dbMode === 'mysql' ? 'mysql' : 'sqlite',
+        ];
+        if (dbMode !== 'mysql' && process.env.PLAYWRIGHT_DB_PATH) {
+          args.push('--db-path', process.env.PLAYWRIGHT_DB_PATH);
+        }
+        execFileSync(py, args, {
+          cwd: rootDir,
+          env: process.env,
+          stdio: 'pipe',
+          timeout: 20000,
+        });
+      }
+      void workerInfo;
+      await use();
+    },
+    { scope: 'worker', auto: true },
+  ],
+
   runtimeMonitor: async ({ page }, use, testInfo) => {
     const consoleErrors: CapturedConsoleError[] = [];
     const pageErrors: string[] = [];
@@ -58,9 +106,9 @@ export const test = base.extend<{ runtimeMonitor: AppRuntimeMonitor }>({
     const onRequestFailed = (req: Request) => {
       const url = req.url();
       const errText = req.failure()?.errorText || 'unknown network failure';
-      // Chromium (net::ERR_ABORTED) and Firefox (NS_BINDING_ABORTED) cancel external Google Fonts fetches on mid-flight page.reload().
+      // Chromium (net::ERR_ABORTED), Firefox (NS_BINDING_ABORTED), and WebKit (Load request cancelled) cancel external Google Fonts fetches on mid-flight page.reload().
       if (
-        (errText === 'net::ERR_ABORTED' || errText === 'NS_BINDING_ABORTED') &&
+        (errText === 'net::ERR_ABORTED' || errText === 'NS_BINDING_ABORTED' || errText === 'Load request cancelled') &&
         (url.includes('fonts.gstatic.com') || url.includes('fonts.googleapis.com'))
       ) {
         return;

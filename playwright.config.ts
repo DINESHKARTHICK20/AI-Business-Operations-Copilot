@@ -15,7 +15,7 @@ export default defineConfig({
   expect: {
     timeout: 10_000,
   },
-  globalTimeout: 10 * 60 * 1000,
+  globalTimeout: 20 * 60 * 1000,
   outputDir: process.env.PLAYWRIGHT_OUTPUT_DIR || 'test-results/run-artifacts',
   reporter: [
     ['list'],

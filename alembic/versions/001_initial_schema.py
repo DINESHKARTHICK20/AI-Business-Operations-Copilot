@@ -21,7 +21,7 @@ def upgrade() -> None:
     # 1. users table
     op.create_table(
         'users',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('name', sa.String(length=255), nullable=False),
         sa.Column('email', sa.String(length=255), nullable=False),
         sa.Column('password_hash', sa.String(length=255), nullable=False),
@@ -60,7 +60,7 @@ def upgrade() -> None:
     # 3. customers table
     op.create_table(
         'customers',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('name', sa.String(length=255), nullable=False),
         sa.Column('email', sa.String(length=255), server_default='', nullable=False),
@@ -86,7 +86,7 @@ def upgrade() -> None:
     # 4. products table (composite unique on user_id, sku)
     op.create_table(
         'products',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('name', sa.String(length=255), nullable=False),
         sa.Column('sku', sa.String(length=100), nullable=False),
@@ -140,7 +140,7 @@ def upgrade() -> None:
     # 6. invoice_items table (CASCADE invoice, SET NULL product)
     op.create_table(
         'invoice_items',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('invoice_id', sa.String(length=128), nullable=False),
         sa.Column('product_id', sa.BigInteger(), nullable=True),
@@ -163,7 +163,7 @@ def upgrade() -> None:
     # 7. employees table
     op.create_table(
         'employees',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('name', sa.String(length=255), nullable=False),
         sa.Column('role', sa.String(length=100), server_default='', nullable=False),
@@ -184,7 +184,7 @@ def upgrade() -> None:
     # 8. business_activities table
     op.create_table(
         'business_activities',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('icon', sa.String(length=100), server_default='Activity', nullable=False),
         sa.Column('text', sa.Text(), nullable=False),
@@ -202,7 +202,7 @@ def upgrade() -> None:
     # 9. notifications table
     op.create_table(
         'notifications',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('type', sa.String(length=100), server_default='info', nullable=False),
         sa.Column('title', sa.String(length=255), nullable=False),
@@ -220,7 +220,7 @@ def upgrade() -> None:
     # 10. profit_products table
     op.create_table(
         'profit_products',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('name', sa.String(length=255), nullable=False),
         sa.Column('category', sa.String(length=100), server_default='General', nullable=False),
@@ -238,7 +238,7 @@ def upgrade() -> None:
     # 11. expenses table
     op.create_table(
         'expenses',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('user_id', sa.BigInteger(), nullable=False),
         sa.Column('category', sa.String(length=100), server_default='Operating', nullable=False),
         sa.Column('amount', sa.Numeric(precision=14, scale=2), server_default=sa.text('0.00'), nullable=False),
@@ -256,7 +256,7 @@ def upgrade() -> None:
     # 12. legacy_orphans_archive table
     op.create_table(
         'legacy_orphans_archive',
-        sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column('id', sa.BigInteger().with_variant(sa.Integer(), 'sqlite'), autoincrement=True, nullable=False),
         sa.Column('source_table', sa.String(length=100), nullable=False),
         sa.Column('source_id', sa.BigInteger(), nullable=False),
         sa.Column('original_user_id', sa.BigInteger(), nullable=False),

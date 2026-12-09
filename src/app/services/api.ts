@@ -87,17 +87,39 @@ export interface Invoice {
   line_items?: InvoiceItem[];
 }
 
-export interface ChurnPredictionResult {
+export interface ChurnPredictionAvailable {
   customer_id?: number;
   name?: string;
+  has_prediction?: true;
   churn_probability: number;
   risk: "HIGH" | "MEDIUM" | "LOW";
   recommendation: string;
+  model_metrics?: Record<string, unknown>;
 }
 
-export interface InventoryForecastResult {
+export interface ChurnPredictionUnavailable {
+  customer_id?: number;
+  name?: string;
+  has_prediction: false;
+  risk: "UNKNOWN";
+  churn_probability: null;
+  message: string;
+  recommendation: string;
+  model_metrics?: Record<string, unknown>;
+}
+
+export type ChurnPredictionResult = ChurnPredictionAvailable | ChurnPredictionUnavailable;
+
+export function isChurnPredictionAvailable(
+  res: ChurnPredictionResult | null | undefined
+): res is ChurnPredictionAvailable {
+  return Boolean(res && res.has_prediction !== false && typeof res.churn_probability === "number");
+}
+
+export interface InventoryForecastAvailable {
   product_id: number;
   name: string;
+  has_prediction?: true;
   current_stock: number;
   reorder_level: number;
   predicted_demand_7_days: number;
@@ -105,6 +127,28 @@ export interface InventoryForecastResult {
   stockout_risk: "HIGH" | "MEDIUM" | "LOW";
   recommended_reorder: number;
   recommendation: string;
+  model_metrics?: Record<string, unknown>;
+}
+
+export interface InventoryForecastUnavailable {
+  product_id: number;
+  name: string;
+  has_prediction: false;
+  message: string;
+  stockout_risk: "UNKNOWN";
+  predicted_demand_7_days: null;
+  predicted_demand_30_days: null;
+  recommended_reorder: number;
+  recommendation: string;
+  model_metrics?: Record<string, unknown>;
+}
+
+export type InventoryForecastResult = InventoryForecastAvailable | InventoryForecastUnavailable;
+
+export function isInventoryForecastAvailable(
+  res: InventoryForecastResult | null | undefined
+): res is InventoryForecastAvailable {
+  return Boolean(res && res.has_prediction !== false && typeof res.predicted_demand_7_days === "number");
 }
 
 export interface SalesForecastResult {
@@ -267,11 +311,22 @@ export interface CopilotResponse {
   chart?: boolean;
 }
 
+export interface ReportPagination {
+  page: number;
+  page_size: number;
+  total_rows: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
+}
+
 export interface ReportData {
   report_type?: string;
   headers: string[];
   rows: (string | number)[][];
   summary: Array<{ label: string; value: string }>;
+  pagination?: ReportPagination;
+  truncated?: boolean;
 }
 
 export interface ProfitProduct {
@@ -299,6 +354,53 @@ export interface UserSession {
   email: string;
   company?: string;
   biz_type?: string;
+}
+
+export interface UserSettings {
+  user_id?: number;
+  name: string;
+  email: string;
+  company: string;
+  biz_type: string;
+  website: string;
+  country: string;
+  phone: string;
+  job_title: string;
+  theme: "light" | "dark" | "system";
+  accent_color: string;
+  compact_mode: boolean;
+  notify_inventory_alerts: boolean;
+  notify_invoice_events: boolean;
+  notify_ai_insights: boolean;
+  ai_proactive_insights: boolean;
+  ai_action_suggestions: boolean;
+  default_page_size: 10 | 25 | 50 | 100;
+  settings_schema_ready?: boolean;
+  company_profile_supported?: boolean;
+  persistence_supported?: boolean;
+  migration_notice?: string | null;
+  updated_at?: string | null;
+  user?: UserSession;
+}
+
+export interface UserSettingsUpdatePayload {
+  section?: "company" | "profile" | "appearance" | "notifications" | "ai" | "all";
+  name?: string;
+  company?: string;
+  biz_type?: string;
+  website?: string;
+  country?: string;
+  phone?: string;
+  job_title?: string;
+  theme?: "light" | "dark" | "system";
+  accent_color?: string;
+  compact_mode?: boolean;
+  notify_inventory_alerts?: boolean;
+  notify_invoice_events?: boolean;
+  notify_ai_insights?: boolean;
+  ai_proactive_insights?: boolean;
+  ai_action_suggestions?: boolean;
+  default_page_size?: number;
 }
 
 export interface AuthResponse {
@@ -361,25 +463,31 @@ function getCookie(name: string): string | null {
   return match ? decodeURIComponent(match[3]) : null;
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+interface RequestOptions extends RequestInit {
+  timeout?: number;
+  suppressUnauthorizedEvent?: boolean;
+}
+
+async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
+  const { timeout, suppressUnauthorizedEvent, ...fetchOptions } = options;
   const baseUrl = getBaseApiUrl();
   const primaryUrl = `${baseUrl}${endpoint}`;
-  const method = (options.method || "GET").toUpperCase();
+  const method = (fetchOptions.method || "GET").toUpperCase();
   const csrfToken = inMemoryCsrfToken || getCookie("csrf_token");
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(csrfToken && ["POST", "PUT", "PATCH", "DELETE"].includes(method) ? { "X-CSRF-Token": csrfToken } : {}),
-    ...((options.headers as Record<string, string>) || {}),
+    ...((fetchOptions.headers as Record<string, string>) || {}),
   };
 
   const controller = new AbortController();
-  const timeoutMs = (options as any)?.timeout || 15000;
+  const timeoutMs = timeout || 15000;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   const executeFetch = async (targetUrl: string) => {
     return await fetch(targetUrl, {
-      ...options,
+      ...fetchOptions,
       signal: controller.signal,
       headers,
       credentials: "include",
@@ -409,7 +517,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       errorJson = null;
     }
 
-    if (res.status === 401) {
+    if (res.status === 401 && !suppressUnauthorizedEvent) {
       const reasonDetail = errorJson?.detail || errorText || "Unauthorized - session expired";
       if (typeof localStorage !== "undefined") {
         try {
@@ -517,6 +625,26 @@ async function requestBlob(endpoint: string, options: RequestInit = {}): Promise
   return await res.blob();
 }
 
+// ─── Bounded Multi-Page Tenant Fetcher (Prevents First-Page Truncation) ──────
+
+const DEFAULT_API_CHUNK_SIZE = 500;
+const MAX_CLIENT_FETCH_ROWS = 25000;
+
+async function fetchAllTenantPages<T>(
+  fetchChunk: (limit: number, offset: number) => Promise<T[]>
+): Promise<T[]> {
+  const allRows: T[] = [];
+  let offset = 0;
+  while (allRows.length < MAX_CLIENT_FETCH_ROWS) {
+    const chunk = await fetchChunk(DEFAULT_API_CHUNK_SIZE, offset);
+    if (!Array.isArray(chunk) || chunk.length === 0) break;
+    allRows.push(...chunk);
+    if (chunk.length < DEFAULT_API_CHUNK_SIZE) break;
+    offset += chunk.length;
+  }
+  return allRows;
+}
+
 // ─── API Client Methods ───────────────────────────────────────────────────────
 
 export const api = {
@@ -526,7 +654,12 @@ export const api = {
   },
 
   // Customers
-  async getCustomers(limit: number = 500, offset: number = 0): Promise<Customer[]> {
+  async getCustomers(limit?: number, offset?: number): Promise<Customer[]> {
+    if (limit === undefined && offset === undefined) {
+      return fetchAllTenantPages<Customer>((chunkLimit, chunkOffset) =>
+        request<Customer[]>(`/api/customers?limit=${chunkLimit}&offset=${chunkOffset}`)
+      );
+    }
     const params = new URLSearchParams();
     if (limit !== undefined) params.append("limit", String(limit));
     if (offset !== undefined) params.append("offset", String(offset));
@@ -567,15 +700,20 @@ export const api = {
     support_tickets: number;
     complaints: number;
     average_order_value: number;
-  }): Promise<ChurnPredictionResult> {
-    return request<ChurnPredictionResult>("/api/predict/churn", {
+  }): Promise<ChurnPredictionAvailable> {
+    return request<ChurnPredictionAvailable>("/api/predict/churn", {
       method: "POST",
       body: JSON.stringify(params),
     });
   },
 
   // Employees
-  async getEmployees(limit: number = 500, offset: number = 0): Promise<Employee[]> {
+  async getEmployees(limit?: number, offset?: number): Promise<Employee[]> {
+    if (limit === undefined && offset === undefined) {
+      return fetchAllTenantPages<Employee>((chunkLimit, chunkOffset) =>
+        request<Employee[]>(`/api/employees?limit=${chunkLimit}&offset=${chunkOffset}`)
+      );
+    }
     const params = new URLSearchParams();
     if (limit !== undefined) params.append("limit", String(limit));
     if (offset !== undefined) params.append("offset", String(offset));
@@ -604,7 +742,12 @@ export const api = {
   },
 
   // Inventory / Products
-  async getInventory(limit: number = 500, offset: number = 0): Promise<Product[]> {
+  async getInventory(limit?: number, offset?: number): Promise<Product[]> {
+    if (limit === undefined && offset === undefined) {
+      return fetchAllTenantPages<Product>((chunkLimit, chunkOffset) =>
+        request<Product[]>(`/api/inventory?limit=${chunkLimit}&offset=${chunkOffset}`)
+      );
+    }
     const params = new URLSearchParams();
     if (limit !== undefined) params.append("limit", String(limit));
     if (offset !== undefined) params.append("offset", String(offset));
@@ -664,7 +807,12 @@ export const api = {
   },
 
   // Invoices
-  async getInvoices(limit: number = 500, offset: number = 0): Promise<Invoice[]> {
+  async getInvoices(limit?: number, offset?: number): Promise<Invoice[]> {
+    if (limit === undefined && offset === undefined) {
+      return fetchAllTenantPages<Invoice>((chunkLimit, chunkOffset) =>
+        request<Invoice[]>(`/api/invoices?limit=${chunkLimit}&offset=${chunkOffset}`)
+      );
+    }
     const params = new URLSearchParams();
     if (limit !== undefined) params.append("limit", String(limit));
     if (offset !== undefined) params.append("offset", String(offset));
@@ -785,18 +933,58 @@ export const api = {
   // Reports
   async getReport(
     reportType: string,
-    filters?: { startDate?: string; endDate?: string }
+    filters?: { startDate?: string; endDate?: string; page?: number; pageSize?: number }
   ): Promise<ReportData> {
     const params = new URLSearchParams();
     if (filters?.startDate) params.append("start_date", filters.startDate);
     if (filters?.endDate) params.append("end_date", filters.endDate);
+    if (filters?.page !== undefined) params.append("page", String(filters.page));
+    if (filters?.pageSize !== undefined) params.append("page_size", String(filters.pageSize));
     const qs = params.toString();
     return request<ReportData>(`/api/reports/${encodeURIComponent(reportType)}${qs ? `?${qs}` : ""}`);
+  },
+
+  async downloadReportPDF(
+    reportType: string,
+    filters?: { startDate?: string; endDate?: string }
+  ): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (filters?.startDate) params.append("start_date", filters.startDate);
+    if (filters?.endDate) params.append("end_date", filters.endDate);
+    const qs = params.toString();
+    return requestBlob(`/api/reports/${encodeURIComponent(reportType)}/pdf${qs ? `?${qs}` : ""}`);
+  },
+
+  async downloadReportCSV(
+    reportType: string,
+    filters?: { startDate?: string; endDate?: string }
+  ): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (filters?.startDate) params.append("start_date", filters.startDate);
+    if (filters?.endDate) params.append("end_date", filters.endDate);
+    const qs = params.toString();
+    return requestBlob(`/api/reports/${encodeURIComponent(reportType)}/csv${qs ? `?${qs}` : ""}`);
   },
 
   // Profit Analyzer
   async getProfitProducts(): Promise<ProfitProduct[]> {
     return request<ProfitProduct[]>("/api/profit/products");
+  },
+
+  async downloadProfitPDF(filters?: { category?: string; search?: string }): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (filters?.category && filters.category !== "All") params.append("category", filters.category);
+    if (filters?.search?.trim()) params.append("search", filters.search.trim());
+    const qs = params.toString();
+    return requestBlob(`/api/profit/pdf${qs ? `?${qs}` : ""}`);
+  },
+
+  async downloadProfitCSV(filters?: { category?: string; search?: string }): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (filters?.category && filters.category !== "All") params.append("category", filters.category);
+    if (filters?.search?.trim()) params.append("search", filters.search.trim());
+    const qs = params.toString();
+    return requestBlob(`/api/profit/csv${qs ? `?${qs}` : ""}`);
   },
 
   // Notifications
@@ -814,8 +1002,12 @@ export const api = {
     return request<{ status: string }>("/api/notifications/read-all", { method: "POST" });
   },
 
-  async markNotificationRead(id: number): Promise<{ status: string }> {
-    return request<{ status: string }>(`/api/notifications/${id}/read`, { method: "POST" });
+  async markNotificationRead(id: number): Promise<{ status: string; id?: number; read?: boolean }> {
+    return request<{ status: string; id?: number; read?: boolean }>(`/api/notifications/${id}/read`, { method: "POST" });
+  },
+
+  async markNotificationUnread(id: number): Promise<{ status: string; id?: number; read?: boolean }> {
+    return request<{ status: string; id?: number; read?: boolean }>(`/api/notifications/${id}/unread`, { method: "POST" });
   },
 
   async deleteNotification(id: number): Promise<{ status: string }> {
@@ -842,6 +1034,7 @@ export const api = {
     const res = await request<AuthResponse>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify(data),
+      suppressUnauthorizedEvent: true,
     });
     // Session is maintained strictly via HttpOnly cookie; ensure no session tokens exist in localStorage
     if (typeof localStorage !== "undefined") {
@@ -858,7 +1051,9 @@ export const api = {
 
   async getCurrentUser(): Promise<AuthResponse> {
     try {
-      return await request<AuthResponse>("/api/auth/me");
+      return await request<AuthResponse>("/api/auth/me", {
+        suppressUnauthorizedEvent: true,
+      });
     } catch (err: any) {
       if (typeof localStorage !== "undefined" && err?.message?.includes("401")) {
         try {
@@ -867,6 +1062,18 @@ export const api = {
       }
       throw err;
     }
+  },
+
+  // User & Workspace Settings (DEF-003)
+  async getSettings(): Promise<UserSettings> {
+    return request<UserSettings>("/api/settings");
+  },
+
+  async updateSettings(payload: UserSettingsUpdatePayload): Promise<UserSettings & { status?: string }> {
+    return request<UserSettings & { status?: string }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
   },
 
   async getMe(email?: string): Promise<AuthResponse> {

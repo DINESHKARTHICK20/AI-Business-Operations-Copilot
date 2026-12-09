@@ -45,7 +45,7 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -70,6 +70,7 @@ class User(Base):
     notifications: Mapped[List["Notification"]] = relationship("Notification", back_populates="user", cascade="all, delete-orphan")
     profit_products: Mapped[List["ProfitProduct"]] = relationship("ProfitProduct", back_populates="user", cascade="all, delete-orphan")
     expenses: Mapped[List["Expense"]] = relationship("Expense", back_populates="user", cascade="all, delete-orphan")
+    settings: Mapped[Optional["UserSetting"]] = relationship("UserSetting", back_populates="user", uselist=False, cascade="all, delete-orphan")
 
 
 # ============================================================
@@ -107,7 +108,7 @@ class Customer(Base):
         MYSQL_TABLE_ARGS,
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     email: Mapped[str] = mapped_column(String(255), default="", server_default="")
@@ -139,7 +140,7 @@ class Product(Base):
         MYSQL_TABLE_ARGS,
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     sku: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
@@ -184,6 +185,7 @@ class Invoice(Base):
     customer_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True)
     invoice_number: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    idempotency_payload_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     client: Mapped[str] = mapped_column(String(255), nullable=False)
     amount: Mapped[str] = mapped_column(String(50), default="$0.00", server_default="$0.00")
     amount_num: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), server_default=text("0.00"))
@@ -236,7 +238,7 @@ class InvoiceItem(Base):
         MYSQL_TABLE_ARGS,
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     invoice_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     # SET NULL / RESTRICT preserves line item records when product catalog item is altered
@@ -285,7 +287,7 @@ class Employee(Base):
     __tablename__ = "employees"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(100), default="", server_default="")
@@ -306,7 +308,7 @@ class BusinessActivity(Base):
     __tablename__ = "business_activities"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     icon: Mapped[str] = mapped_column(String(100), default="Activity", server_default="Activity")
     text: Mapped[str] = mapped_column(Text, nullable=False)
@@ -324,7 +326,7 @@ class Notification(Base):
     __tablename__ = "notifications"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     type: Mapped[str] = mapped_column(String(100), default="info", server_default="info")
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -342,7 +344,7 @@ class ProfitProduct(Base):
     __tablename__ = "profit_products"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     category: Mapped[str] = mapped_column(String(100), default="General", server_default="General")
@@ -360,7 +362,7 @@ class Expense(Base):
     __tablename__ = "expenses"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     category: Mapped[str] = mapped_column(String(100), default="Operating", server_default="Operating")
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"), server_default=text("0.00"))
@@ -378,7 +380,7 @@ class LegacyOrphansArchive(Base):
     __tablename__ = "legacy_orphans_archive"
     __table_args__ = (MYSQL_TABLE_ARGS,)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     source_table: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     source_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     original_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
@@ -425,5 +427,35 @@ class ConcurrencyLease(Base):
     acquired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+
+# ============================================================
+# 15. USER SETTINGS (DEF-003 REAL SETTINGS PERSISTENCE)
+# ============================================================
+class UserSetting(Base):
+    __tablename__ = "user_settings"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_user_settings_user_id"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    website: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    country: Mapped[str] = mapped_column(String(100), default="India", server_default="India")
+    phone: Mapped[str] = mapped_column(String(50), default="", server_default="")
+    job_title: Mapped[str] = mapped_column(String(120), default="", server_default="")
+    theme: Mapped[str] = mapped_column(String(20), default="light", server_default="light")
+    accent_color: Mapped[str] = mapped_column(String(20), default="#4f46e5", server_default="#4f46e5")
+    compact_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    notify_inventory_alerts: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("1"))
+    notify_invoice_events: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("1"))
+    notify_ai_insights: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("1"))
+    ai_proactive_insights: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("1"))
+    ai_action_suggestions: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("1"))
+    default_page_size: Mapped[int] = mapped_column(Integer, default=10, server_default=text("10"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    user: Mapped["User"] = relationship("User", back_populates="settings")
 
 

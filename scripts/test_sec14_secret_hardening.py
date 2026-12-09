@@ -24,11 +24,39 @@ from typing import Dict, Any, List
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-os.environ["USE_MYSQL"] = "true"
+SQLITE_ISOLATED_MODE = "--sqlite-isolated" in sys.argv[1:]
+
+from scripts.isolated_test_env import (
+    activate_isolated_mysql_env,
+    activate_isolated_sqlite_env,
+    assert_isolated_engine,
+    assert_isolated_sqlite_engine,
+    cleanup_isolated_users,
+    cleanup_new_rate_limit_keys,
+    reset_test_mysql_tables,
+    snapshot_rate_limit_keys,
+)
+
+if SQLITE_ISOLATED_MODE:
+    _sec14_tmp_dir = Path(tempfile.mkdtemp(prefix="bizops_sec14_sqlite_"))
+    _sec14_sqlite_db = (_sec14_tmp_dir / "sec14_test.db").resolve()
+    activate_isolated_sqlite_env(_sec14_sqlite_db, verbose=True)
+else:
+    _sec14_tmp_dir = None
+    _sec14_sqlite_db = None
+    activate_isolated_mysql_env(verify_live=True, verbose=True)
 
 from starlette.testclient import TestClient
 from sqlalchemy import text
-from backend.database import engine, test_database_connection
+from backend.database import engine, is_mysql_mode, test_database_connection
+
+if SQLITE_ISOLATED_MODE:
+    assert not is_mysql_mode(), "ISOLATION ABORT: SQLite mode cannot target MySQL."
+    assert_isolated_sqlite_engine(engine, _sec14_sqlite_db)
+else:
+    assert is_mysql_mode(), "ISOLATION ABORT: MySQL mode required on bizops_test."
+    assert_isolated_engine(engine)
+
 from backend.security_config import (
     check_secret_strength,
     sanitize_sensitive_text,
@@ -38,20 +66,28 @@ from backend.rate_limiter import login_limiter, hash_identifier, session_cleanup
 from scripts.db_baseline import capture_db_baseline, compare_db_baselines
 from backend.ai_backend import (
     app,
+    init_db,
     SECRET_KEY,
     RATE_LIMIT_SALT,
     generate_session_csrf_token,
     verify_session_csrf_token,
 )
 
+if SQLITE_ISOLATED_MODE:
+    init_db()
+
 
 class SEC14VerificationSuite:
     def __init__(self):
+        if not SQLITE_ISOLATED_MODE:
+            assert_isolated_engine(engine)
+            reset_test_mysql_tables(engine)
         self.client = TestClient(app)
         self.results: Dict[str, Dict[str, Any]] = {}
         self.disposable_user_ids: List[int] = []
         self.disposable_tokens: List[str] = []
         self.disposable_emails: List[str] = []
+        self.pre_rate_keys = snapshot_rate_limit_keys(engine) if not SQLITE_ISOLATED_MODE else set()
         self.pre_baseline = capture_db_baseline(engine)
         self.baseline_act = self.pre_baseline["counts"].get("business_activities", 0)
 
@@ -78,28 +114,34 @@ class SEC14VerificationSuite:
         return uid, email, pw
 
     def cleanup(self):
-        with engine.begin() as conn:
-            for tok in self.disposable_tokens:
-                conn.execute(text("DELETE FROM user_sessions WHERE token = :t"), {"t": tok})
-            if self.disposable_user_ids:
-                conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
+        if not SQLITE_ISOLATED_MODE:
+            assert_isolated_engine(engine)
+            with engine.begin() as conn:
+                for tok in self.disposable_tokens:
+                    conn.execute(text("DELETE FROM user_sessions WHERE token = :t"), {"t": tok})
+            cleanup_isolated_users(engine, self.disposable_user_ids)
+            cleanup_new_rate_limit_keys(engine, self.pre_rate_keys)
+        else:
+            assert_isolated_sqlite_engine(engine, _sec14_sqlite_db)
+            with engine.begin() as conn:
+                for tok in self.disposable_tokens:
+                    conn.execute(text("DELETE FROM user_sessions WHERE token = :t"), {"t": tok})
                 for uid in self.disposable_user_ids:
-                    conn.execute(text("DELETE FROM user_sessions WHERE user_id = :u"), {"u": uid})
-                    conn.execute(text("DELETE FROM business_activities WHERE user_id = :u"), {"u": uid})
-                    conn.execute(text("DELETE FROM notifications WHERE user_id = :u"), {"u": uid})
-                    conn.execute(text("DELETE FROM invoice_sequences WHERE user_id = :u"), {"u": uid})
+                    for tbl in ("user_sessions", "business_activities", "notifications", "invoice_sequences"):
+                        conn.execute(text(f"DELETE FROM {tbl} WHERE user_id = :u"), {"u": uid})
                     conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})
-                conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
-            for em in self.disposable_emails:
-                for rk in (
-                    f"login:{hash_identifier(f'acc_global:{em}')}",
-                    f"login:{hash_identifier(f'acc_ip:127.0.0.1:{em}')}",
-                    f"login:{hash_identifier(f'acc_ip:testclient:{em}')}",
-                ):
-                    conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": rk})
-            conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"signup:{hash_identifier('ip:127.0.0.1')}"})
-            conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"signup:{hash_identifier('ip:testclient')}"})
-            conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": session_cleanup_limiter._backend._make_key("uid:admin_maintenance")})
+                for em in self.disposable_emails:
+                    for rk in (
+                        f"login:{hash_identifier(f'acc_global:{em}')}",
+                        f"login:{hash_identifier(f'acc_ip:127.0.0.1:{em}')}",
+                        f"login:{hash_identifier(f'acc_ip:testclient:{em}')}",
+                    ):
+                        conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": rk})
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"login:{hash_identifier('ip:127.0.0.1')}"})
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"login:{hash_identifier('ip:testclient')}"})
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"signup:{hash_identifier('ip:127.0.0.1')}"})
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": f"signup:{hash_identifier('ip:testclient')}"})
+                conn.execute(text("DELETE FROM rate_limits WHERE rate_key = :rk"), {"rk": session_cleanup_limiter._backend._make_key("uid:admin_maintenance")})
         self.disposable_tokens.clear()
         self.disposable_user_ids.clear()
         self.disposable_emails.clear()
@@ -192,17 +234,24 @@ class SEC14VerificationSuite:
 
             # 5, 6, 8, 9. Multi-worker & Restart Secret Consistency + Cross-Worker CSRF + Rate-Limit Consistency
             uid, disp_email, disp_pw = self.create_disposable_user("sec14_worker")
-            self.disposable_emails.append("sec14_rl_worker@disposable.local")
+            rl_email = f"sec14_rl_{secrets.token_hex(5)}@disposable.local"
+            self.disposable_emails.append(rl_email)
+
+            worker_env = os.environ.copy()
+            worker_env["BIZOPS_DISABLE_DOTENV"] = "1"
+            assert "bizops_staging" not in str(worker_env.get("DATABASE_URL", "")).lower()
 
             p1 = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "backend.ai_backend:app", "--host", "127.0.0.1", "--port", "8031", "--log-level", "error"],
                 cwd=str(ROOT_DIR),
+                env=worker_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             p2 = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "backend.ai_backend:app", "--host", "127.0.0.1", "--port", "8032", "--log-level", "error"],
                 cwd=str(ROOT_DIR),
+                env=worker_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -254,7 +303,6 @@ class SEC14VerificationSuite:
                     cross_worker_csrf_ok = (rw2.status == 200)
 
                 # Rate-limit consistency across Worker 1 and Worker 2
-                rl_email = "sec14_rl_worker@disposable.local"
                 for i in range(3):
                     try:
                         urllib.request.urlopen(urllib.request.Request(
@@ -293,6 +341,7 @@ class SEC14VerificationSuite:
             p3 = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "backend.ai_backend:app", "--host", "127.0.0.1", "--port", "8033", "--log-level", "error"],
                 cwd=str(ROOT_DIR),
+                env=worker_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -499,12 +548,12 @@ class SEC14VerificationSuite:
         finally:
             self.cleanup()
 
-        # TEST-20: Existing business data integrity after cleanup
+        # TEST-20: Existing business & security data integrity after cleanup (zero excluded tables)
         post_baseline = capture_db_baseline(engine)
         intact, parity_diff = compare_db_baselines(
             self.pre_baseline,
             post_baseline,
-            ignore_tables=("user_sessions", "rate_limits", "concurrency_leases"),
+            ignore_tables=(),
         )
         c_pre = self.pre_baseline["counts"]
         c_post = post_baseline["counts"]

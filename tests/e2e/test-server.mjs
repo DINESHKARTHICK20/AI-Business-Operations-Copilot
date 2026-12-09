@@ -45,7 +45,41 @@ function parseEnvFile(filePath) {
   return result;
 }
 
+function assertNoUnsafeProcessEnvOverrides() {
+  const forbiddenUsers = new Set(['root', 'bizops_app', 'mysql.sys', 'mysql.session']);
+  const activeSqlite = path.resolve(rootDir, 'backend', 'ai_bizops.db').toLowerCase();
+  const dbPath = String(process.env.DB_PATH || '').trim();
+  if (dbPath && (path.resolve(dbPath).toLowerCase() === activeSqlite || dbPath.toLowerCase().includes('bizops_staging'))) {
+    throw new Error(`ISOLATION VIOLATION: Unsafe DB_PATH override detected (${dbPath}).`);
+  }
+  for (const key of ['DATABASE_URL', 'MYSQL_URL', 'MYSQL_DATABASE_URL']) {
+    const raw = String(process.env[key] || '').trim();
+    if (!raw) continue;
+    const low = raw.toLowerCase();
+    if (low.includes('bizops_staging')) {
+      throw new Error(`ISOLATION VIOLATION: Unsafe staging override in ${key}.`);
+    }
+    if (DB_MODE === 'sqlite' && (low.startsWith('mysql') || low.startsWith('postgres'))) {
+      throw new Error(`ISOLATION VIOLATION: Unsafe MySQL override in ${key} during sqlite mode.`);
+    }
+    if (DB_MODE === 'mysql') {
+      let parsed;
+      try {
+        parsed = new URL(raw.replace(/^mysql\+pymysql:\/\//i, 'mysql://'));
+      } catch {
+        throw new Error(`ISOLATION VIOLATION: Malformed override in ${key}.`);
+      }
+      const u = decodeURIComponent(parsed.username || '').trim();
+      const db = parsed.pathname.replace(/^\//, '').toLowerCase();
+      if (!u || forbiddenUsers.has(u.toLowerCase()) || u !== 'bizops_test_app' || db !== 'bizops_test') {
+        throw new Error(`ISOLATION VIOLATION: Unsafe ${key} override (user='${u}', db='${db}').`);
+      }
+    }
+  }
+}
+
 function assertStrictIsolationConfig() {
+  assertNoUnsafeProcessEnvOverrides();
   if (FRONTEND_PORT === 5173 || BACKEND_PORT === 8000) {
     throw new Error(
       `ISOLATION VIOLATION: Refusing active ports (frontend=${FRONTEND_PORT}, backend=${BACKEND_PORT}).`
@@ -225,12 +259,12 @@ function prepareIsolatedSqliteDatabase(pythonBin, env) {
   const initScript = [
     'import json',
     'import backend.database as db',
-    'from backend.models import User, LegacyOrphansArchive, RateLimit, ConcurrencyLease',
+    'from backend.models import User, UserSetting, LegacyOrphansArchive, RateLimit, ConcurrencyLease',
     'assert not db.is_mysql_mode(), "ISOLATION ERROR: MySQL mode must be disabled"',
     'assert db.mysql_engine is None, "ISOLATION ERROR: mysql_engine must not be initialized"',
     'model_cols = [c.name for c in User.__table__.columns]',
     'assert "password" not in model_cols, f"SCHEMA ERROR: legacy password column in ORM: {model_cols}"',
-    'db.Base.metadata.create_all(bind=db.engine, tables=[LegacyOrphansArchive.__table__, RateLimit.__table__, ConcurrencyLease.__table__])',
+    'db.Base.metadata.create_all(bind=db.engine, tables=[UserSetting.__table__, LegacyOrphansArchive.__table__, RateLimit.__table__, ConcurrencyLease.__table__])',
     'print(json.dumps({"ok": True, "sqlite_path": str(db.SQLITE_PATH), "has_legacy_password_col": ("password" in model_cols)}))',
   ].join('\n');
 
@@ -279,7 +313,7 @@ function prepareIsolatedMysqlDatabase(pythonBin, env) {
     'with db.mysql_engine.connect() as conn:',
     '    rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()',
     '    cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM users")).fetchall()]',
-    'assert rev == "008_remove_legacy_password", f"SCHEMA ERROR: Expected alembic 008, got {rev}"',
+    'assert rev in ("008_remove_legacy_password", "009_invoice_idempotency_hash", "010_user_settings_persistence"), f"SCHEMA ERROR: Expected alembic 008/009/010, got {rev}"',
     'assert "password" not in cols, f"SCHEMA ERROR: legacy password column found in MySQL users: {cols}"',
     `if ${freshReset}:`,
     '    reset_test_mysql_tables(db.mysql_engine)',
@@ -322,7 +356,7 @@ let exiting = false;
 let activePythonBin = null;
 let activeIsolatedEnv = null;
 
-function shutdown() {
+function cleanupChildren() {
   if (exiting) return;
   exiting = true;
   if (viteProc?.pid) killPid(viteProc.pid);
@@ -341,12 +375,16 @@ function shutdown() {
       // Non-fatal on shutdown; preflight resets fixtures cleanly at next start too.
     }
   }
-  process.exit(0);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-process.on('exit', shutdown);
+function shutdown(signalCode = 0) {
+  cleanupChildren();
+  process.exit(signalCode);
+}
+
+process.on('SIGINT', () => shutdown(130));
+process.on('SIGTERM', () => shutdown(143));
+process.on('exit', cleanupChildren);
 
 async function main() {
   assertStrictIsolationConfig();

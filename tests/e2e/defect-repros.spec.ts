@@ -1,9 +1,8 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { test as base, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { test, expect } from './fixtures/app-fixtures';
 import {
-  getCsrfCookieFromRequest,
   loginThroughUi,
+  logoutThroughUi,
   makeTestUser,
   navigateSidebar,
   signUpThroughUi,
@@ -33,55 +32,82 @@ async function apiPostJson(page: Page, url: string, body: unknown): Promise<{ st
 }
 
 /**
- * Open Audit Reproducers + Permanent Batch 1 Traceability Matrix
- *
- * Resolved Batch 1 defect regressions have been permanently converted into positive assertions in:
- * - DEF-001 (Tenant SKU 409 conflict + cross-tenant isolation): crm-inventory-invoices.spec.ts & auth-navigation.spec.ts
- * - DEF-002 (Login 429 lockout + Retry-After + UI banner): auth-navigation.spec.ts & scripts/test_batch1_regressions.py
- * - DEF-004 (0% & multi-item invoice PDF + preview precision): crm-inventory-invoices.spec.ts & scripts/test_batch1_regressions.py
- * - DEF-009 (AI Copilot React JSX escaping + javascript: link guard): employees-analytics-ai-settings.spec.ts
- * - DEF-012 (Zero dummy data for new accounts / restarts): auth-navigation.spec.ts & scripts/test_batch1_regressions.py
- * - DEF-013 (Reports all 6 canonical templates, math, filters & exports): employees-analytics-ai-settings.spec.ts
- * - DEF-014 (Inventory Out of Stock/Critical/Low Stock/In Stock + Dashboard & Notification sync): crm-inventory-invoices.spec.ts
+ * Positive Regression Suite for Resolved Audit Defects (Batches 1, 2, & 3)
  */
-base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
-  base('reproduces remaining open UI/API defects cleanly using single disposable tenant setup', async ({
+test.describe('Audit Defect Remediation Verification (Batches 2 & 3)', () => {
+  test('verifies DEF-003, DEF-005..008, DEF-010, DEF-011, DEF-015, and DEF-016 fixes end-to-end', async ({
     page,
+    runtimeMonitor,
   }) => {
-    base.setTimeout(90_000);
-    const records: Record<string, { reproduced_bug: boolean; observed: unknown }> = {};
+    test.setTimeout(120_000);
+    runtimeMonitor.allowExpectedHttpError(/\/api\/invoices/, [409, 422]);
+    runtimeMonitor.allowExpectedHttpError(/\/api\/notifications\/999999/, [404]);
+    runtimeMonitor.allowExpectedHttpError(/\/api\/customers\//, [409]);
+    runtimeMonitor.allowExpectedConsolePattern(/404|409|422/);
 
-    // DEF-010: Unauthenticated "/" auto-redirects to LoginPage instead of showing LandingPage
-    await base.step('DEF-010: Unauthenticated root "/" LandingPage reachability', async () => {
+    // DEF-010: Unauthenticated "/" displays public LandingPage without auto-redirecting to /login
+    await test.step('DEF-010: Public LandingPage reachability and navigation', async () => {
       await page.goto('/', { waitUntil: 'domcontentloaded' });
-      const landingVisible = await page.getByRole('button', { name: 'Get Started Free' }).isVisible().catch(() => false);
-      const loginVisible = await page.getByRole('heading', { name: 'Welcome back' }).isVisible();
-      records['DEF-010'] = { reproduced_bug: !landingVisible && loginVisible, observed: { landingVisible, loginVisible } };
-      expect.soft(landingVisible, 'LandingPage unreachable on "/"; redirected to LoginPage').toBe(true);
+      await expect(page.getByRole('button', { name: 'Get Started Free' }).first()).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Welcome back' })).toHaveCount(0);
     });
 
-    // Register & login clean tenant to probe remaining open defects (DEF-012/001/002/004/009/013 verified in functional suite)
-    const user2 = makeTestUser('defprobe');
+    // Register & login clean tenant
+    const user2 = makeTestUser('defverify');
     await signUpThroughUi(page, user2);
     await loginThroughUi(page, user2.email, user2.password);
 
-    // Execute remaining open reproducers DEF-003, 005, 006, 007, 008, 011, 015, 016
-    await base.step('DEF-003: Settings Company persistence across reload', async () => {
+    // DEF-003: Real Settings persistence across tabs, refresh, AND logout/login
+    await test.step('DEF-003: Real database settings persistence & disabled unavailable security toggles', async () => {
       await navigateSidebar(page, 'Settings');
       await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
-      const companyInput = page.locator('div:has(> label:has-text("Company Name")) input');
-      await companyInput.fill('Persisted Brand Corp');
-      await page.getByRole('button', { name: 'Save Changes' }).click();
-      await expect(page.getByText('Saved').first()).toBeVisible({ timeout: 5000 });
+
+      await page.getByLabel('Company Name *').fill('Persisted Brand Corp');
+      await page.getByLabel('Website').fill('https://persisted-brand.example.com');
+      await page.getByRole('button', { name: 'Save Company Profile' }).click();
+      await expect(page.getByText('Company profile saved to database.')).toBeVisible();
+
+      await page.getByRole('button', { name: 'User Profile' }).click();
+      await page.getByLabel('Full Name *').fill('Ananya Balasubramanian');
+      await page.getByLabel('Job Title / Role').fill('COO');
+      await page.getByRole('button', { name: 'Save Profile' }).click();
+      await expect(page.getByText('User profile saved to database.')).toBeVisible();
+
+      await page.getByRole('button', { name: 'Appearance' }).click();
+      await page.getByRole('button', { name: 'Dark', exact: true }).click();
+      await page.getByRole('switch', { name: /Compact Table Layout/ }).click();
+      await page.getByRole('button', { name: 'Save Appearance' }).click();
+      await expect(page.getByText('Appearance preferences saved to database.')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(true);
+
+      await page.getByRole('button', { name: 'Security' }).click();
+      await expect(page.getByRole('switch', { name: /Two-Factor Authentication/ })).toBeDisabled();
+      await expect(page.getByRole('switch', { name: /Enterprise Single Sign-On/ })).toBeDisabled();
+
+      // Survives hard reload
       await page.reload({ waitUntil: 'domcontentloaded' });
-      const reloadedVal = await companyInput.inputValue();
-      records['DEF-003'] = { reproduced_bug: reloadedVal !== 'Persisted Brand Corp', observed: { reloadedVal } };
-      expect.soft(reloadedVal, 'Settings Company edits did not persist across reload').toBe('Persisted Brand Corp');
+      await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+      await expect(page.getByLabel('Company Name *')).toHaveValue('Persisted Brand Corp');
+      expect(await page.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(true);
+
+      // Survives Logout -> Re-login
+      await logoutThroughUi(page);
+      await loginThroughUi(page, user2.email, user2.password);
+      await navigateSidebar(page, 'Settings');
+      await expect(page.getByLabel('Company Name *')).toHaveValue('Persisted Brand Corp');
+      await expect(page.getByLabel('Website')).toHaveValue('https://persisted-brand.example.com');
+      expect(await page.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(true);
+
+      // Restore Light theme for remaining screenshot/visual clarity checks
+      await page.getByRole('button', { name: 'Appearance' }).click();
+      await page.getByRole('button', { name: 'Light', exact: true }).click();
+      await page.getByRole('button', { name: 'Save Appearance' }).click();
+      await expect(page.getByText('Appearance preferences saved to database.')).toBeVisible();
     });
 
-    // Seed 1 customer and 1 product on clean tenant user2 via UI-authenticated session
+    // Seed Customer, Product, & Employee on clean tenant
     const seededCust = await apiPostJson(page, '/api/customers', {
-      name: 'Probe Customer',
+      name: 'Probe Alpha Customer',
       email: 'probe@example.com',
       company: 'Probe Pvt Ltd',
       status: 'Active',
@@ -89,8 +115,17 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
       ltv: '₹50,000',
       churn: 10,
     });
+    const seededCust2 = await apiPostJson(page, '/api/customers', {
+      name: 'Probe Beta Customer',
+      email: 'beta@example.com',
+      company: 'Beta Logistics',
+      status: 'At Risk',
+      orders: 1,
+      ltv: '₹5,000',
+      churn: 88,
+    });
     const seededProd = await apiPostJson(page, '/api/inventory', {
-      name: 'Probe SKU',
+      name: 'Probe Alpha SKU',
       sku: `PROBE-${Date.now()}`,
       category: 'Software',
       stock: 100,
@@ -98,10 +133,22 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
       price: '₹1,000',
       trend: '+5%',
     });
+    const seededEmp = await apiPostJson(page, '/api/employees', {
+      name: 'Vikram Sethuraman',
+      role: 'Staff Engineer',
+      dept: 'Engineering',
+      salary: '₹1,10,000/mo',
+      status: 'Active',
+      attendance: 98,
+      performance: 95,
+    });
     expect(seededCust.status).toBe(200);
+    expect(seededCust2.status).toBe(200);
     expect(seededProd.status).toBe(200);
+    expect(seededEmp.status).toBe(200);
 
-    await base.step('DEF-005: Invoice Idempotency-Key payload mismatch returns stale 200', async () => {
+    // DEF-005: Invoice Idempotency payload mismatch rejected (409/422)
+    await test.step('DEF-005: Invoice Idempotency payload mismatch returns 409/422', async () => {
       const idemKey = uniqueId('idem');
       const r1 = await page.evaluate(
         async ({ cid, pid, key }) => {
@@ -131,12 +178,12 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
         },
         { cid: seededCust.json.id, pid: seededProd.json.id, key: idemKey }
       );
-      const reproduced = r1.status === 200 && r2.status === 200 && r2.json?.id === r1.json?.id;
-      records['DEF-005'] = { reproduced_bug: reproduced, observed: { r1Status: r1.status, r2Status: r2.status, returnedSameId: r2.json?.id === r1.json?.id } };
-      expect.soft([400, 409, 422]).toContain(r2.status);
+      expect(r1.status).toBe(200);
+      expect([400, 409, 422]).toContain(r2.status);
     });
 
-    await base.step('DEF-006: Reports /api/reports/financial leaks internal UUID inv_... instead of INV-...', async () => {
+    // DEF-006: Reports financial displays INV-... (not inv_ UUID)
+    await test.step('DEF-006: Reports /api/reports/financial displays INV-... sequence number', async () => {
       const invNum = `INV-REP-${uniqueId('R').slice(-5).toUpperCase()}`;
       await apiPostJson(page, '/api/invoices', {
         customer_id: seededCust.json.id,
@@ -150,13 +197,12 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
         return { status: r.status, json: await r.json() };
       });
       const rowsStr = JSON.stringify(finRep.json.rows || []);
-      const hasInvNum = rowsStr.includes(invNum);
-      const hasUuid = rowsStr.includes('inv_');
-      records['DEF-006'] = { reproduced_bug: !hasInvNum && hasUuid, observed: { hasInvNum, hasUuid, sampleRow: finRep.json.rows?.[0] } };
-      expect.soft(rowsStr, 'Reports financial rows expose internal inv_ UUID instead of INV-...').toContain(invNum);
+      expect(rowsStr).toContain(invNum);
+      expect(rowsStr).not.toContain('inv_');
     });
 
-    await base.step('DEF-007: Non-existent / cross-tenant notification mark-read & delete return 200 instead of 404', async () => {
+    // DEF-007: Non-existent notifications -> 404
+    await test.step('DEF-007: Non-existent notification mark-read & delete return 404', async () => {
       const statuses = await page.evaluate(async () => {
         const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
         const csrf = m ? decodeURIComponent(m[1]) : '';
@@ -164,11 +210,11 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
         const r2 = await fetch('/api/notifications/999999', { method: 'DELETE', credentials: 'include', headers: { 'X-CSRF-Token': csrf } });
         return { read: r1.status, del: r2.status };
       });
-      records['DEF-007'] = { reproduced_bug: statuses.read === 200 && statuses.del === 200, observed: statuses };
-      expect.soft(statuses, 'Notifications endpoints returned 200 for nonexistent ID').toEqual({ read: 404, del: 404 });
+      expect(statuses).toEqual({ read: 404, del: 404 });
     });
 
-    await base.step('DEF-008: SQLite linked customer deletion returns 200 instead of 409 Conflict', async () => {
+    // DEF-008: Linked customer deletion returns 409
+    await test.step('DEF-008: Linked customer deletion returns 409 Conflict', async () => {
       const fkCust = await apiPostJson(page, '/api/customers', {
         name: 'FK Linked Customer',
         email: `fk_${Date.now()}@example.com`,
@@ -190,59 +236,91 @@ base.describe('Remaining Known Defect Reproducers (Audit Evidence)', () => {
         const r = await fetch(`/api/customers/${cid}`, { method: 'DELETE', credentials: 'include', headers: { 'X-CSRF-Token': csrf } });
         return r.status;
       }, fkCust.json.id);
-      records['DEF-008'] = { reproduced_bug: delStatus === 200, observed: { delStatus } };
-      expect.soft(delStatus, 'SQLite permitted deletion of customer with linked invoice').toBe(409);
+      expect(delStatus).toBe(409);
     });
 
-    await base.step('DEF-016: Inert Filter buttons & A11y duplicate-H1 / missing-aria telemetry', async () => {
+    // DEF-016: Working Filters across Customers, Inventory, Invoices, Employees + Single <h1> & A11y
+    await test.step('DEF-016: Functional Filters on all 4 pages, single H1 landmarks, aria-labels, and honest Profile', async () => {
+      // Customers Filter
       await navigateSidebar(page, 'Customers');
-      const domBefore = await page.locator('main').innerHTML();
       await page.getByRole('button', { name: 'Filter' }).click();
-      const domAfter = await page.locator('main').innerHTML();
-      await navigateSidebar(page, 'AI Business Health');
-      const a11yStats = await page.evaluate(() => {
-        const h1Count = document.querySelectorAll('h1').length;
-        const unlabeledBtns = Array.from(document.querySelectorAll('button')).filter(
-          (b) => !(b.textContent || '').trim() && !b.getAttribute('aria-label') && !b.getAttribute('title')
-        ).length;
-        return { h1Count, unlabeledBtns };
-      });
+      await page.locator('#cust-filter-status').selectOption('At Risk');
+      await page.getByRole('button', { name: 'Apply Filters' }).click();
+      await expect(page.getByText('Filtered view: 1 of')).toBeVisible();
+      await page.getByRole('button', { name: 'Clear All' }).click();
+
+      // Inventory Filter
+      await navigateSidebar(page, 'Inventory');
+      await page.getByRole('button', { name: 'Filter' }).click();
+      await page.locator('#inv-filter-status').selectOption('Out of Stock');
+      await page.getByRole('button', { name: 'Apply Filters' }).click();
+      await expect(page.getByText('No products match your search or active filters.')).toBeVisible();
+      await page.getByRole('button', { name: 'Reset Filters' }).click();
+
+      // Invoices Filter
+      await navigateSidebar(page, 'Invoices');
+      await page.getByRole('button', { name: 'Filter' }).click();
+      await page.locator('#inv-ledger-status').selectOption('Paid');
+      await page.getByRole('button', { name: 'Apply Filters' }).click();
+      await expect(page.getByText('Filtered view: 1 of')).toBeVisible();
+      await page.getByRole('button', { name: 'Clear All' }).click();
+
+      // Employees Filter
+      await navigateSidebar(page, 'Employees');
+      await page.getByRole('button', { name: 'Filter' }).click();
+      await page.locator('#emp-filter-dept').selectOption('Sales');
+      await page.getByRole('button', { name: 'Apply Filters' }).click();
+      await expect(page.getByText('No employees match your filters')).toBeVisible();
+      await page.getByRole('button', { name: 'Clear Filters' }).click();
+
+      // Single H1 & zero missing aria-label on icon buttons across Dashboard/Health/Action/Profit
+      for (const pLabel of ['Dashboard', 'AI Business Health', 'AI Action Center', 'Profit Analyzer']) {
+        await navigateSidebar(page, pLabel);
+        const a11yStats = await page.evaluate(() => {
+          const h1Count = document.querySelectorAll('h1').length;
+          const unlabeledBtns = Array.from(document.querySelectorAll('button')).filter(
+            (b) => !(b.textContent || '').trim() && !b.getAttribute('aria-label') && !b.getAttribute('title')
+          ).length;
+          return { h1Count, unlabeledBtns };
+        });
+        expect(a11yStats.h1Count, `Expected exactly 1 <h1> on ${pLabel}`).toBe(1);
+        expect(a11yStats.unlabeledBtns, `Expected 0 unlabeled buttons on ${pLabel}`).toBe(0);
+      }
+
+      // Profile uses genuine workspace data (no fake 2 devices / 2FA Enabled)
       await navigateSidebar(page, 'Profile');
       const profileText = await page.locator('main').innerText();
-      const profileHasFake2Devices = profileText.includes('2 devices') || profileText.includes('2FA Enabled');
-      const obs = {
-        customersFilterButtonMutatesDom: domBefore !== domAfter,
-        businessHealthH1Count: a11yStats.h1Count,
-        dashboardUnlabeledIconButtons: a11yStats.unlabeledBtns,
-        profileHasHardcodedValues: profileHasFake2Devices,
-      };
-      records['DEF-016'] = { reproduced_bug: !obs.customersFilterButtonMutatesDom && obs.businessHealthH1Count > 1, observed: obs };
-      expect.soft(obs.customersFilterButtonMutatesDom, 'Customers Filter button had zero DOM/UI effect').toBe(true);
-      expect.soft(obs.businessHealthH1Count, 'Multiple <h1> landmarks on Business Health page').toBe(1);
+      expect(profileText).toContain('Ananya Balasubramanian');
+      expect(profileText).not.toContain('2 devices');
+      expect(profileText).not.toContain('2FA Enabled');
     });
 
-    await base.step('DEF-011: Reports/Profit PDF button exports .html instead of .pdf', async () => {
+    // DEF-011: Reports/Profit PDF downloads valid .pdf
+    await test.step('DEF-011: Profit Analyzer PDF button downloads genuine .pdf document', async () => {
       await navigateSidebar(page, 'Profit Analyzer');
       const [dl] = await Promise.all([
         page.waitForEvent('download'),
         page.getByRole('button', { name: 'PDF' }).click(),
       ]);
-      const filename = dl.suggestedFilename();
-      records['DEF-011'] = { reproduced_bug: !filename.toLowerCase().endsWith('.pdf'), observed: { filename } };
-      expect.soft(filename.toLowerCase(), `Downloaded ${filename} instead of .pdf`).toMatch(/\.pdf$/);
+      expect(dl.suggestedFilename().toLowerCase()).toMatch(/\.pdf$/);
     });
 
-    await base.step('DEF-015: TopBar H1 heading crushes to width=0 at tablet 768px viewport', async () => {
+    // DEF-015: TopBar H1 maintains readable width on 320px mobile & 768px tablet
+    await test.step('DEF-015: TopBar H1 non-crushing layout on 320px mobile and 768px tablet', async () => {
       await navigateSidebar(page, 'Dashboard');
-      await page.setViewportSize({ width: 768, height: 1024 });
-      const box = await page.getByRole('banner').getByRole('heading', { level: 1, name: 'Dashboard' }).boundingBox();
+      for (const vp of [
+        { width: 320, height: 760 },
+        { width: 768, height: 1024 },
+      ]) {
+        await page.setViewportSize(vp);
+        const box = await page.getByRole('banner').getByRole('heading', { level: 1, name: 'Dashboard' }).boundingBox();
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        expect(box?.width ?? 0, `TopBar H1 crushed at ${vp.width}px`).toBeGreaterThan(20);
+        expect(overflow, `Horizontal overflow at ${vp.width}px`).toBeLessThanOrEqual(2);
+      }
       await page.setViewportSize({ width: 1366, height: 768 });
-      const width = box?.width ?? 0;
-      records['DEF-015'] = { reproduced_bug: width < 2, observed: { tablet768HeadingWidth: width } };
-      expect.soft(width, 'TopBar H1 heading crushed to width=0 on 768px tablet').toBeGreaterThan(20);
     });
 
-    const outPath = path.join(process.cwd(), 'test-results', 'defect_probes_summary.json');
-    fs.writeFileSync(outPath, JSON.stringify(records, null, 2), 'utf8');
+    runtimeMonitor.assertZeroUnexpectedErrors();
   });
 });

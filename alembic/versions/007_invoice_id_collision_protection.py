@@ -6,7 +6,7 @@ Create Date: 2026-11-28 09:40:00
 """
 import re
 from typing import Sequence, Union
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision: str = '007_invoice_id_protection'
@@ -16,6 +16,27 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        op.add_column('invoices', sa.Column('invoice_number', sa.String(length=128), nullable=True))
+        op.add_column('invoices', sa.Column('idempotency_key', sa.String(length=128), nullable=True))
+        op.add_column('invoices', sa.Column('created_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False))
+        op.execute(sa.text("UPDATE invoices SET invoice_number = id WHERE invoice_number IS NULL"))
+        op.create_unique_constraint('uq_invoices_user_number', 'invoices', ['user_id', 'invoice_number'])
+        op.create_unique_constraint('uq_invoices_user_idempotency', 'invoices', ['user_id', 'idempotency_key'])
+        op.create_index('idx_invoices_user_number', 'invoices', ['user_id', 'invoice_number'])
+        op.create_table(
+            'invoice_sequences',
+            sa.Column('user_id', sa.BigInteger(), nullable=False),
+            sa.Column('last_number', sa.BigInteger(), server_default=sa.text('0'), nullable=False),
+            sa.Column('updated_at', sa.DateTime(), server_default=sa.text('CURRENT_TIMESTAMP'), nullable=False),
+            sa.ForeignKeyConstraint(['user_id'], ['users.id'], name='fk_invoice_sequences_user', ondelete='CASCADE'),
+            sa.PrimaryKeyConstraint('user_id'),
+            mysql_engine='InnoDB',
+            mysql_charset='utf8mb4',
+            mysql_collate='utf8mb4_unicode_ci'
+        )
+        return
+
     bind = op.get_bind()
     dialect_name = bind.dialect.name
     inspector = sa.inspect(bind)
@@ -113,6 +134,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if context.is_offline_mode():
+        op.drop_table('invoice_sequences')
+        op.drop_index('idx_invoices_user_number', table_name='invoices')
+        op.drop_constraint('uq_invoices_user_idempotency', 'invoices', type_='unique')
+        op.drop_constraint('uq_invoices_user_number', 'invoices', type_='unique')
+        op.drop_column('invoices', 'created_at')
+        op.drop_column('invoices', 'idempotency_key')
+        op.drop_column('invoices', 'invoice_number')
+        return
+
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     inv_columns = [c['name'] for c in inspector.get_columns('invoices')]
