@@ -635,12 +635,23 @@ async function fetchAllTenantPages<T>(
 ): Promise<T[]> {
   const allRows: T[] = [];
   let offset = 0;
+  let reachedSafetyCap = false;
   while (allRows.length < MAX_CLIENT_FETCH_ROWS) {
     const chunk = await fetchChunk(DEFAULT_API_CHUNK_SIZE, offset);
     if (!Array.isArray(chunk) || chunk.length === 0) break;
     allRows.push(...chunk);
     if (chunk.length < DEFAULT_API_CHUNK_SIZE) break;
     offset += chunk.length;
+    if (allRows.length >= MAX_CLIENT_FETCH_ROWS) {
+      reachedSafetyCap = true;
+      break;
+    }
+  }
+  if (reachedSafetyCap) {
+    console.warn(`Client pagination reached bounded limit (${MAX_CLIENT_FETCH_ROWS} rows).`);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("bizops_data_truncated", { detail: { limit: MAX_CLIENT_FETCH_ROWS } }));
+    }
   }
   return allRows;
 }

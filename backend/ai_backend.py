@@ -27,7 +27,7 @@ import backend.security_config  # noqa: F401
 import math
 import threading
 from fastapi import FastAPI, HTTPException, Query, Header, Depends, Request, Response
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, validator
@@ -988,6 +988,12 @@ async def enforce_payload_size_limit(request: Request, call_next):
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    force_https = os.environ.get("FORCE_HTTPS_REDIRECT", "false").strip().lower() in ("1", "true", "yes")
+    if force_https and not is_request_https(request) and request.url.path != "/health":
+        raw_host = (request.headers.get("host") or request.url.netloc or "").strip()
+        if raw_host and not any(ch in raw_host for ch in ("\r", "\n", " ", "@", "/", "\\")):
+            https_url = str(request.url.replace(scheme="https", netloc=raw_host))
+            return RedirectResponse(url=https_url, status_code=307)
     try:
         response = await call_next(request)
     except HTTPException as http_exc:
@@ -4048,10 +4054,20 @@ def get_invoices(
         )
         rows = [dict(r) for r in cursor.fetchall()]
 
-        for row in rows:
-            row["invoice_number"] = row.get("invoice_number") or row["id"]
-            cursor.execute("SELECT * FROM invoice_items WHERE invoice_id = ? AND user_id = ?", (row["id"], user["id"]))
-            row["line_items"] = [dict(item) for item in cursor.fetchall()]
+        if rows:
+            inv_ids = [row["id"] for row in rows]
+            placeholders = ", ".join("?" for _ in inv_ids)
+            cursor.execute(
+                f"SELECT * FROM invoice_items WHERE user_id = ? AND invoice_id IN ({placeholders})",
+                tuple([user["id"]] + inv_ids),
+            )
+            items_by_inv: Dict[str, list] = {}
+            for item in cursor.fetchall():
+                item_dict = dict(item)
+                items_by_inv.setdefault(item_dict["invoice_id"], []).append(item_dict)
+            for row in rows:
+                row["invoice_number"] = row.get("invoice_number") or row["id"]
+                row["line_items"] = items_by_inv.get(row["id"], [])
 
         return rows
     finally:
@@ -4855,6 +4871,140 @@ def create_invoice(request: Request, inv: InvoiceCreate, user: dict = Depends(ge
             pass
 
 
+def _reverse_invoice_inventory_and_customer(
+    cursor,
+    user_id: int,
+    invoice_id: str,
+    customer_id: Optional[int],
+    amount_num: float,
+) -> None:
+    """Restore linked product stock/status and reverse customer order metrics atomically."""
+    cursor.execute(
+        "SELECT product_id, quantity FROM invoice_items WHERE invoice_id = ? AND user_id = ? AND product_id IS NOT NULL",
+        (invoice_id, user_id),
+    )
+    qty_by_pid: Dict[int, int] = {}
+    for row in cursor.fetchall():
+        rd = dict(row)
+        pid = rd.get("product_id")
+        qty = int(rd.get("quantity") or 0)
+        if pid is not None and qty > 0:
+            qty_by_pid[int(pid)] = qty_by_pid.get(int(pid), 0) + qty
+
+    lock_clause = " FOR UPDATE" if is_mysql_mode() else ""
+    for pid in sorted(qty_by_pid.keys()):
+        qty = qty_by_pid[pid]
+        cursor.execute(
+            f"SELECT stock, reorder FROM products WHERE id = ? AND user_id = ?{lock_clause}",
+            (pid, user_id),
+        )
+        prod_row = cursor.fetchone()
+        if prod_row:
+            pd_dict = dict(prod_row)
+            restored_stock = int(pd_dict.get("stock") or 0) + qty
+            restored_status = _compute_product_status(restored_stock, int(pd_dict.get("reorder") or 0))
+            cursor.execute(
+                "UPDATE products SET stock = stock + ?, status = ? WHERE id = ? AND user_id = ?",
+                (qty, restored_status, pid, user_id),
+            )
+
+    if customer_id is not None:
+        amt_dec = max(0.0, float(_to_decimal(amount_num, "0.00")))
+        cursor.execute(
+            """
+            UPDATE customers
+            SET orders = CASE WHEN orders > 0 THEN orders - 1 ELSE 0 END,
+                total_spend = CASE WHEN total_spend > ? THEN total_spend - ? ELSE 0 END
+            WHERE id = ? AND user_id = ?
+            """,
+            (amt_dec, amt_dec, customer_id, user_id),
+        )
+
+
+def _reapply_invoice_inventory_and_customer(
+    cursor,
+    conn,
+    user_id: int,
+    invoice_id: str,
+    display_num: str,
+    customer_id: Optional[int],
+    amount_num: float,
+) -> None:
+    """Re-deduct linked product stock and re-apply customer metrics when reactivating a Cancelled invoice."""
+    cursor.execute(
+        "SELECT product_id, quantity FROM invoice_items WHERE invoice_id = ? AND user_id = ? AND product_id IS NOT NULL",
+        (invoice_id, user_id),
+    )
+    qty_by_pid: Dict[int, int] = {}
+    for row in cursor.fetchall():
+        rd = dict(row)
+        pid = rd.get("product_id")
+        qty = int(rd.get("quantity") or 0)
+        if pid is not None and qty > 0:
+            qty_by_pid[int(pid)] = qty_by_pid.get(int(pid), 0) + qty
+
+    lock_clause = " FOR UPDATE" if is_mysql_mode() else ""
+    for pid in sorted(qty_by_pid.keys()):
+        qty = qty_by_pid[pid]
+        cursor.execute(
+            f"SELECT name, stock, reorder FROM products WHERE id = ? AND user_id = ?{lock_clause}",
+            (pid, user_id),
+        )
+        prod_row = cursor.fetchone()
+        if not prod_row:
+            raise HTTPException(status_code=404, detail=f"Product ID {pid} no longer exists in your inventory.")
+        pd_dict = dict(prod_row)
+        cur_stock = int(pd_dict.get("stock") or 0)
+        if qty > cur_stock:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Insufficient stock for '{pd_dict.get('name')}' to reactivate invoice. Requested {qty}, available {cur_stock}.",
+            )
+        new_stock = cur_stock - qty
+        reorder = int(pd_dict.get("reorder") or 0)
+        new_status = _compute_product_status(new_stock, reorder)
+        cursor.execute(
+            "UPDATE products SET stock = stock - ?, status = ? WHERE id = ? AND user_id = ? AND stock >= ?",
+            (qty, new_status, pid, user_id, qty),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Insufficient stock for '{pd_dict.get('name')}' during concurrent reactivation.",
+            )
+        _emit_stock_notification_if_needed(
+            conn, user_id, str(pd_dict.get("name") or ""), new_stock, reorder, new_status,
+            f"Stock reduced to {new_stock} unit(s) after reactivating invoice #{display_num}.",
+        )
+
+    if customer_id is not None:
+        amt_dec = max(0.0, float(_to_decimal(amount_num, "0.00")))
+        cursor.execute(
+            "UPDATE customers SET orders = orders + 1, total_spend = total_spend + ? WHERE id = ? AND user_id = ?",
+            (amt_dec, customer_id, user_id),
+        )
+
+
+def _sync_invoice_status_side_effects(
+    cursor,
+    conn,
+    user_id: int,
+    invoice_id: str,
+    display_num: str,
+    old_status: Optional[str],
+    new_status: Optional[str],
+    customer_id: Optional[int],
+    amount_num: float,
+) -> None:
+    """Apply or reverse stock & customer spend changes when transitioning into or out of Cancelled."""
+    was_cancelled = (old_status or "").strip().lower() == "cancelled"
+    now_cancelled = (new_status or "").strip().lower() == "cancelled"
+    if not was_cancelled and now_cancelled:
+        _reverse_invoice_inventory_and_customer(cursor, user_id, invoice_id, customer_id, amount_num)
+    elif was_cancelled and not now_cancelled:
+        _reapply_invoice_inventory_and_customer(cursor, conn, user_id, invoice_id, display_num, customer_id, amount_num)
+
+
 @app.put("/api/invoices/{invoice_id}")
 def update_invoice(invoice_id: str, inv_upd: InvoiceUpdate, user: dict = Depends(get_authenticated_user)):
     """Update mutable metadata on an existing tenant-owned invoice without altering internal ID or ownership."""
@@ -4864,16 +5014,25 @@ def update_invoice(invoice_id: str, inv_upd: InvoiceUpdate, user: dict = Depends
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, invoice_number, due, issued, status FROM invoices WHERE id = ? AND user_id = ?", (invoice_id, user["id"]))
+        cursor.execute(
+            "SELECT id, invoice_number, due, issued, status, customer_id, amount_num FROM invoices WHERE id = ? AND user_id = ?",
+            (invoice_id, user["id"]),
+        )
         existing = cursor.fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Invoice not found")
 
         curr = dict(existing)
+        old_status = curr.get("status") or "Pending"
         final_num = new_num if new_num is not None else (curr.get("invoice_number") or curr["id"])
         final_due = (inv_upd.due.strip() if inv_upd.due is not None else curr.get("due") or "")
         final_issued = (inv_upd.issued.strip() if inv_upd.issued is not None else curr.get("issued") or "")
-        final_status = new_status if new_status is not None else (curr.get("status") or "Pending")
+        final_status = new_status if new_status is not None else old_status
+
+        _sync_invoice_status_side_effects(
+            cursor, conn, user["id"], invoice_id, str(final_num),
+            old_status, final_status, curr.get("customer_id"), float(curr.get("amount_num") or 0.0),
+        )
 
         cursor.execute("""
             UPDATE invoices
@@ -4916,13 +5075,20 @@ def update_invoice_status(invoice_id: str, status_data: InvoiceStatusUpdate, use
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, invoice_number, client, amount FROM invoices WHERE id = ? AND user_id = ?", (invoice_id, user["id"]))
+        cursor.execute(
+            "SELECT id, invoice_number, client, amount, amount_num, customer_id, status FROM invoices WHERE id = ? AND user_id = ?",
+            (invoice_id, user["id"]),
+        )
         existing = cursor.fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Invoice not found")
 
         curr = dict(existing)
         display_num = curr.get("invoice_number") or curr["id"]
+        _sync_invoice_status_side_effects(
+            cursor, conn, user["id"], invoice_id, str(display_num),
+            curr.get("status"), norm_status, curr.get("customer_id"), float(curr.get("amount_num") or 0.0),
+        )
 
         cursor.execute("UPDATE invoices SET status = ? WHERE id = ? AND user_id = ?", (norm_status, invoice_id, user["id"]))
         if norm_status in ("Paid", "Overdue"):
@@ -4962,12 +5128,20 @@ def delete_invoice(invoice_id: str, user: dict = Depends(get_authenticated_user)
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, invoice_number FROM invoices WHERE id = ? AND user_id = ?", (invoice_id, user["id"]))
+        cursor.execute(
+            "SELECT id, invoice_number, status, customer_id, amount_num FROM invoices WHERE id = ? AND user_id = ?",
+            (invoice_id, user["id"]),
+        )
         existing = cursor.fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Invoice not found")
 
-        display_num = dict(existing).get("invoice_number") or invoice_id
+        curr = dict(existing)
+        display_num = curr.get("invoice_number") or invoice_id
+        if (curr.get("status") or "").strip().lower() != "cancelled":
+            _reverse_invoice_inventory_and_customer(
+                cursor, user["id"], invoice_id, curr.get("customer_id"), float(curr.get("amount_num") or 0.0),
+            )
         cursor.execute("DELETE FROM invoice_items WHERE invoice_id = ? AND user_id = ?", (invoice_id, user["id"]))
         cursor.execute("DELETE FROM invoices WHERE id = ? AND user_id = ?", (invoice_id, user["id"]))
         # Sequence counter in invoice_sequences is intentionally NOT decremented so deleted numbers are never reused.
@@ -5586,20 +5760,18 @@ def compute_business_health(user_id: int, conn=None):
         close_after = True
     cursor = conn.cursor()
 
-    cursor.execute("SELECT COUNT(*) FROM customers WHERE user_id = ?", (user_id,))
-    total_customers = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM products WHERE user_id = ?", (user_id,))
-    total_products = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM invoices WHERE user_id = ?", (user_id,))
-    total_invoices = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM employees WHERE user_id = ?", (user_id,))
-    total_employees = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM profit_products WHERE user_id = ?", (user_id,))
-    total_profit = cursor.fetchone()[0]
+    cursor.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM customers WHERE user_id = ?),
+            (SELECT COUNT(*) FROM products WHERE user_id = ?),
+            (SELECT COUNT(*) FROM invoices WHERE user_id = ?),
+            (SELECT COUNT(*) FROM employees WHERE user_id = ?),
+            (SELECT COUNT(*) FROM profit_products WHERE user_id = ?)
+        """,
+        (user_id, user_id, user_id, user_id, user_id),
+    )
+    total_customers, total_products, total_invoices, total_employees, total_profit = cursor.fetchone()
 
     if total_customers == 0 and total_products == 0 and total_invoices == 0 and total_employees == 0 and total_profit == 0:
         now_str = datetime.now().strftime("%b %d, %Y, %I:%M %p")
@@ -5906,10 +6078,10 @@ def get_dashboard_stats(user: dict = Depends(get_authenticated_user)):
     """, (user["id"],))
     low_stock_products = [dict(r) for r in cursor.fetchall()]
 
-    conn.close()
-
-    health_info = compute_business_health(user["id"])
+    health_info = compute_business_health(user["id"], conn=conn)
     overall_health = health_info["overall_score"]
+
+    conn.close()
 
     formatted_today = f"₹{today_revenue_num:,.0f}" if today_revenue_num > 0 else "₹0"
     formatted_monthly = _format_compact_inr(monthly_rev_num)
@@ -6735,7 +6907,10 @@ def export_report_csv(
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Report-Truncated": "true" if data.get("truncated") else "false",
+        },
     )
 
 
@@ -6761,6 +6936,7 @@ def export_report_pdf(
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Type": "application/pdf",
+            "X-Report-Truncated": "true" if data.get("truncated") else "false",
         },
     )
 
@@ -7076,6 +7252,9 @@ def get_action_center(user: dict = Depends(get_authenticated_user)):
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"], include_in_schema=False)
 def serve_spa_frontend(full_path: str, request: Request):
     clean_path = full_path.lstrip("/")
+    path_parts = [seg for seg in clean_path.split("/") if seg]
+    if ".." in path_parts or any(seg.startswith(".") and seg != ".well-known" for seg in path_parts):
+        raise HTTPException(status_code=404, detail="Not found")
     # Strictly protect API routes, auth endpoints, health, docs, redoc, and schema from being caught by SPA fallback
     if (
         clean_path.startswith("api/")

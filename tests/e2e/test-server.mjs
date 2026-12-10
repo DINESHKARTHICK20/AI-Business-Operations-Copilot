@@ -313,7 +313,7 @@ function prepareIsolatedMysqlDatabase(pythonBin, env) {
     'with db.mysql_engine.connect() as conn:',
     '    rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()',
     '    cols = [r[0] for r in conn.execute(text("SHOW COLUMNS FROM users")).fetchall()]',
-    'assert rev in ("008_remove_legacy_password", "009_invoice_idempotency_hash", "010_user_settings_persistence"), f"SCHEMA ERROR: Expected alembic 008/009/010, got {rev}"',
+    'assert rev in ("008_remove_legacy_password", "009_invoice_idempotency_hash", "010_user_settings_persistence", "011_performance_indexes"), f"SCHEMA ERROR: Expected alembic 008/009/010/011, got {rev}"',
     'assert "password" not in cols, f"SCHEMA ERROR: legacy password column found in MySQL users: {cols}"',
     `if ${freshReset}:`,
     '    reset_test_mysql_tables(db.mysql_engine)',

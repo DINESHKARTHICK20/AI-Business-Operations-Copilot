@@ -47,6 +47,10 @@ jobs:
       run: npm run build
 
     - name: Verify Alembic offline SQL generation
+      env:
+        USE_MYSQL: "true"
+        DB_BACKEND: mysql
+        DATABASE_URL: "mysql+pymysql://ci:ci@localhost:3306/bizops_ci"
       run: |
         alembic upgrade head --sql > /dev/null
         alembic downgrade head:base --sql > /dev/null
