@@ -673,13 +673,17 @@ function TopBar({ page, setPage, user, onToggleSidebar }: { page: Page; setPage:
         })
         .catch(() => { });
     };
-    refreshNotifs();
+    if (page !== "notifications") {
+      refreshNotifs();
+    }
     const onSync = (ev: Event) => {
       const ce = ev as CustomEvent<{ unread?: number }>;
       if (typeof ce?.detail?.unread === "number") {
         setUnreadNotifs(ce.detail.unread);
       } else {
-        refreshNotifs();
+        if (page !== "notifications") {
+      refreshNotifs();
+    }
       }
     };
     window.addEventListener("bizops_notifications_updated", onSync);
@@ -6747,6 +6751,13 @@ function ReportsPage({ user, defaultPageSize = 50 }: { user?: UserSession | null
                   ))}
                 </div>
               </div>
+              {/* Truncation Notice */}
+              {reportDataState.truncated && (
+                <div role="status" className="mb-4 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0 text-amber-600" aria-hidden="true" />
+                  <span>Results capped at 25,000 rows for bounded processing. Narrow your date range filter to inspect a complete subset.</span>
+                </div>
+              )}
               {/* Data Table */}
               <div className="overflow-x-auto rounded-xl border border-slate-100">
                 <table className="w-full text-xs">

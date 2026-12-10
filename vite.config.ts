@@ -115,6 +115,36 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor') || id.includes('lodash')) {
+              return 'charts-vendor';
+            }
+            if (id.includes('lucide-react')) {
+              return 'icons-vendor';
+            }
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
+              return 'react-vendor';
+            }
+            if (
+              id.includes('@radix-ui') ||
+              id.includes('cmdk') ||
+              id.includes('sonner') ||
+              id.includes('vaul') ||
+              id.includes('next-themes') ||
+              id.includes('react-day-picker') ||
+              id.includes('react-hook-form') ||
+              id.includes('react-resizable-panels') ||
+              id.includes('embla-carousel')
+            ) {
+              return 'ui-vendor';
+            }
+          }
+        },
+      },
+    },
   },
 
   // File types to support raw imports. Never add .css, .tsx, or .ts files to this.
