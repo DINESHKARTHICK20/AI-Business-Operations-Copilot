@@ -274,22 +274,25 @@ test.describe('Phase 3 & 4 — Authentication, Session Security, and Navigation'
     // Active page & URL route persist across reload
     await navigateSidebar(page, 'Customers');
     await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'All Customers (0)' })).toBeVisible();
     expect(new URL(page.url()).pathname).toBe('/customers');
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.reload({ waitUntil: 'networkidle' });
     await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'All Customers (0)' })).toBeVisible();
     expect(new URL(page.url()).pathname).toBe('/customers');
 
     // Deep link & unknown authenticated route -> 404 Back to Dashboard
-    await page.goto('/nonexistent-e2e-route', { waitUntil: 'domcontentloaded' });
+    await page.goto('/nonexistent-e2e-route', { waitUntil: 'networkidle' });
     await expect(page.getByRole('heading', { level: 2, name: 'Page Not Found' })).toBeVisible();
     await page.getByRole('button', { name: 'Back to Dashboard' }).click();
     await expect(page.getByRole('banner').getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
     await navigateSidebar(page, 'Customers');
     await expect(page.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'All Customers (0)' })).toBeVisible();
 
     // Second tab in same authenticated context loads authenticated state and receives multi-tab logout sync
     const tab2 = await context.newPage();
-    await tab2.goto('/', { waitUntil: 'domcontentloaded' });
+    await tab2.goto('/', { waitUntil: 'networkidle' });
     await expect(tab2.getByRole('heading', { level: 1, name: 'Customers' })).toBeVisible({ timeout: 10000 });
 
     await logoutThroughUi(page);
