@@ -23,15 +23,17 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.isolated_test_env import (
-    _normalize_url_password,
+    assert_no_unsafe_env_overrides,
     _validate_test_url,
     cleanup_new_rate_limit_keys,
     create_isolated_fixture_user,
     snapshot_rate_limit_keys,
+    verify_mysql_isolation_live,
 )
 
 
 def main() -> int:
+    assert_no_unsafe_env_overrides("mysql", role="restricted_runtime")
     test_env_path = PROJECT_ROOT / ".env.test.local"
     env_vals = dotenv_values(test_env_path) if test_env_path.exists() else {}
     raw_runtime_url = (
@@ -46,30 +48,42 @@ def main() -> int:
                 {
                     "status": "BLOCKED",
                     "reason": "BIZOPS_TEST_RUNTIME_URL is not configured in .env.test.local.",
-                    "required_operator_sql": [
-                        "CREATE USER IF NOT EXISTS 'bizops_test_runtime'@'localhost' IDENTIFIED BY '<TEST_RUNTIME_PASSWORD>';",
-                        "GRANT SELECT, INSERT, UPDATE, DELETE ON `bizops\\_test`.* TO 'bizops_test_runtime'@'localhost';",
-                        "FLUSH PRIVILEGES;",
-                    ],
+                    "required_operator_action": "Run '.venv\\Scripts\\python.exe scripts\\configure_test_mysql.py --configure-roles' locally.",
                 },
                 indent=2,
             )
         )
         return 2
 
-    norm_url = _normalize_url_password(raw_runtime_url)
-    user, db_name, _, _ = _validate_test_url(norm_url)
-    if db_name != "bizops_test":
-        raise RuntimeError(f"ISOLATION ABORT: BIZOPS_TEST_RUNTIME_URL must target bizops_test, got {db_name}")
+    try:
+        url, user, db_name, port = _validate_test_url(raw_runtime_url, role="restricted_runtime")
+        live_info = verify_mysql_isolation_live(url, role="restricted_runtime")
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "BLOCKED",
+                    "reason": f"Restricted runtime account check could not authenticate or failed role validation: {type(exc).__name__}",
+                    "detail": str(exc),
+                    "required_operator_action": "Configure valid credentials for bizops_test_runtime@localhost locally via: .\\.venv\\Scripts\\python.exe scripts\\configure_test_mysql.py --configure-roles",
+                },
+                indent=2,
+            )
+        )
+        return 2
 
     # Disable active .env and force runtime URL BEFORE importing backend modules
     os.environ["BIZOPS_DISABLE_DOTENV"] = "1"
     os.environ["ENVIRONMENT"] = "development"
     os.environ["USE_MYSQL"] = "true"
     os.environ["DB_BACKEND"] = "mysql"
-    os.environ["DATABASE_URL"] = norm_url
-    os.environ["MYSQL_URL"] = norm_url
-    os.environ["MYSQL_DATABASE_URL"] = norm_url
+    os.environ["DATABASE_URL"] = url
+    os.environ["MYSQL_URL"] = url
+    os.environ["MYSQL_DATABASE_URL"] = url
+    for sk in ("SECRET_KEY", "RATE_LIMIT_SALT", "ADMIN_API_KEY"):
+        v = env_vals.get(sk)
+        if v and str(v).strip():
+            os.environ[sk] = str(v).strip()
     os.environ.setdefault("SECRET_KEY", "iso_runtime_secret_key_for_verification_32_bytes_min")
     os.environ.setdefault("RATE_LIMIT_SALT", "iso_runtime_rate_salt_for_verification_32_bytes_min")
 
@@ -78,19 +92,7 @@ def main() -> int:
     from backend.database import engine
 
     with engine.connect() as conn:
-        grants = [r[0].split(" IDENTIFIED BY ")[0] for r in conn.execute(text("SHOW GRANTS FOR CURRENT_USER()")).fetchall()]
-        grant_blob = " | ".join(grants).upper()
-        for forbidden in ("ALL PRIVILEGES", "CREATE ", "ALTER ", "DROP ", "INDEX "):
-            if forbidden in grant_blob:
-                raise RuntimeError(f"Account '{user}' is NOT least-privilege DML-only: {grants}")
-
-        # Negative staging isolation check
-        staging_denied = False
-        try:
-            conn.execute(text("SELECT 1 FROM bizops_staging.users LIMIT 1"))
-        except Exception:
-            staging_denied = True
-        assert staging_denied, "ISOLATION ABORT: Runtime test user can access bizops_staging!"
+        grants = live_info["grants"]
 
         # Negative DDL denial check
         ddl_denied = False

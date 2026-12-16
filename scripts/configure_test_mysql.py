@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - non-Windows platforms
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_TEST_LOCAL = PROJECT_ROOT / ".env.test.local"
-FORBIDDEN_USERS = {"root", "bizops_app", "mysql.sys", "mysql.session"}
+FORBIDDEN_USERS = {"root", "bizops_app", "bizops_migrator", "mysql.sys", "mysql.session"}
 
 
 def _mask_msg(msg: str, pw: str) -> str:
@@ -249,13 +249,83 @@ def read_masked_password(
     return line.rstrip("\r\n")
 
 
+def configure_role_urls_locally(host: str, port: int) -> int:
+    """Safely update BIZOPS_TEST_RUNTIME_URL & BIZOPS_TEST_RESTORE_URL in existing .env.test.local via masked input."""
+    if not ENV_TEST_LOCAL.exists():
+        print("ABORT: .env.test.local does not exist yet. Run scripts/configure_test_mysql.py first.", file=sys.stderr)
+        return 2
+
+    role_specs = [
+        ("BIZOPS_TEST_RUNTIME_URL", "bizops_test_runtime", "bizops_test", "DML-only"),
+        ("BIZOPS_TEST_RESTORE_URL", "bizops_restore_app", "bizops_restore_test", "isolated restore"),
+    ]
+    updates = {}
+    for env_key, user, db_name, label in role_specs:
+        prompt = f"Enter MySQL password for {user}@{host}:{port}/{db_name} ({label}, * masked): "
+        try:
+            pw = read_masked_password(prompt)
+        except (EOFError, KeyboardInterrupt):
+            print("\nABORT: Password entry cancelled.", file=sys.stderr)
+            return 1
+        if not pw:
+            print(f"ABORT: Empty password is not allowed for {user}.", file=sys.stderr)
+            return 2
+        try:
+            conn = pymysql.connect(host=host, port=port, user=user, password=pw, database=db_name, charset="utf8mb4", connect_timeout=10)
+            with conn.cursor() as cur:
+                cur.execute("SELECT DATABASE(), CURRENT_USER()")
+                act_db, act_user = cur.fetchone()
+                if str(act_db or "").lower() != db_name:
+                    print(f"ABORT: Connected DB '{act_db}' != '{db_name}'.", file=sys.stderr)
+                    return 2
+                for probe in ("SHOW TABLES FROM bizops_staging", "SELECT 1 FROM bizops_staging.users LIMIT 1"):
+                    try:
+                        cur.execute(probe)
+                        cur.fetchall()
+                        print(f"ABORT: {act_user} accessed bizops_staging!", file=sys.stderr)
+                        return 2
+                    except pymysql.MySQLError as de:
+                        if (de.args[0] if de.args else None) not in (1044, 1142):
+                            raise
+            conn.close()
+        except Exception as exc:
+            print(f"ERROR: Could not authenticate {user}@{host}:{port}/{db_name}: {_mask_msg(str(exc), pw)}", file=sys.stderr)
+            return 1
+        updates[env_key] = f"mysql+pymysql://{quote(user, safe='')}:{quote(pw, safe='')}@{host}:{port}/{db_name}"
+
+    lines = ENV_TEST_LOCAL.read_text(encoding="utf-8").splitlines()
+    out = []
+    written = set()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in updates:
+                if k in written:
+                    continue
+                out.append(f"{k}={updates[k]}")
+                written.add(k)
+                continue
+        out.append(line)
+    for k, val in updates.items():
+        if k not in written:
+            out.append(f"{k}={val}")
+    ENV_TEST_LOCAL.write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("SUCCESS: Updated BIZOPS_TEST_RUNTIME_URL & BIZOPS_TEST_RESTORE_URL cleanly in .env.test.local.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Configure isolated MySQL test credentials in .env.test.local without displaying passwords.")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=3306)
     parser.add_argument("--database", default="bizops_test")
     parser.add_argument("--user", default="bizops_test_app")
+    parser.add_argument("--configure-roles", action="store_true", help="Configure BIZOPS_TEST_RUNTIME_URL and BIZOPS_TEST_RESTORE_URL in existing .env.test.local")
     args = parser.parse_args()
+
+    if args.configure_roles:
+        return configure_role_urls_locally(host=args.host, port=args.port)
 
     prompt = f"Enter MySQL password for {args.user}@{args.host}:{args.port}/{args.database} (* masked): "
     try:
