@@ -17,7 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.engine import Engine
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -130,16 +130,73 @@ def capture_db_baseline(
         "tenant_ownership": {},
         "content_checksums": {},
         "auth_security": {},
+        "schema": {},
     }
 
     with engine.connect() as conn:
         tables = _list_tables(conn, is_mysql=is_mysql)
+        sorted_tables = sorted(tables)
+        data_table_names = [t for t in sorted_tables if t != "alembic_version"]
         if is_mysql:
             baseline["database"] = conn.execute(text("SELECT DATABASE()")).scalar()
         if "alembic_version" in tables:
             baseline["alembic_revision"] = conn.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
             ).scalar()
+
+        inspector = sa_inspect(conn)
+        schema_columns: Dict[str, List[Dict[str, Any]]] = {}
+        schema_fks: Dict[str, List[Dict[str, Any]]] = {}
+        schema_indexes: Dict[str, List[Dict[str, Any]]] = {}
+        for tbl in sorted_tables:
+            cols = inspector.get_columns(tbl)
+            schema_columns[tbl] = [
+                {
+                    "name": c.get("name"),
+                    "type": str(c.get("type")),
+                    "nullable": bool(c.get("nullable", True)),
+                    "default": str(c.get("default")) if c.get("default") is not None else None,
+                }
+                for c in cols
+            ]
+            fks = inspector.get_foreign_keys(tbl)
+            schema_fks[tbl] = sorted(
+                [
+                    {
+                        "name": fk.get("name"),
+                        "constrained_columns": list(fk.get("constrained_columns") or []),
+                        "referred_table": fk.get("referred_table"),
+                        "referred_columns": list(fk.get("referred_columns") or []),
+                        "ondelete": (fk.get("options") or {}).get("ondelete"),
+                    }
+                    for fk in fks
+                ],
+                key=lambda item: (str(item.get("name") or ""), str(item.get("constrained_columns"))),
+            )
+            idxs = inspector.get_indexes(tbl)
+            schema_indexes[tbl] = sorted(
+                [
+                    {
+                        "name": idx.get("name"),
+                        "column_names": list(idx.get("column_names") or []),
+                        "unique": bool(idx.get("unique", False)),
+                    }
+                    for idx in idxs
+                ],
+                key=lambda item: str(item.get("name") or ""),
+            )
+
+        baseline["schema"] = {
+            "total_tables": len(sorted_tables),
+            "data_tables": len(data_table_names),
+            "all_tables": sorted_tables,
+            "data_table_names": data_table_names,
+            "total_foreign_keys": sum(len(v) for v in schema_fks.values()),
+            "total_indexes": sum(len(v) for v in schema_indexes.values()),
+            "columns": schema_columns,
+            "foreign_keys": schema_fks,
+            "indexes": schema_indexes,
+        }
 
         for tbl in CORE_COUNT_TABLES:
             if tbl in tables:
@@ -376,6 +433,21 @@ def compare_db_baselines(
             "before": pre.get("alembic_revision"),
             "after": post.get("alembic_revision"),
         }
+
+    if pre.get("schema") and post.get("schema"):
+        if pre["schema"] != post["schema"]:
+            schema_diff = {}
+            for sk in ("total_tables", "data_tables", "all_tables", "total_foreign_keys", "total_indexes"):
+                if pre["schema"].get(sk) != post["schema"].get(sk):
+                    schema_diff[sk] = {"before": pre["schema"].get(sk), "after": post["schema"].get(sk)}
+            for sub in ("columns", "foreign_keys", "indexes"):
+                if pre["schema"].get(sub) != post["schema"].get(sub):
+                    schema_diff[sub] = {"changed_tables": [
+                        t for t in sorted(set((pre["schema"].get(sub) or {}).keys()) | set((post["schema"].get(sub) or {}).keys()))
+                        if (pre["schema"].get(sub) or {}).get(t) != (post["schema"].get(sub) or {}).get(t)
+                    ]}
+            if schema_diff:
+                diffs["schema"] = schema_diff
 
     return len(diffs) == 0, diffs
 
