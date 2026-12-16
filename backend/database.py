@@ -42,14 +42,15 @@ def normalize_database_url(url: str) -> str:
     elif url.startswith("postgresql://") and not url.startswith("postgresql+"):
         url = "postgresql+psycopg://" + url[len("postgresql://"):]
 
-    # Handle multiple '@' in URL (when password contains unencoded '@')
-    if url.count("@") > 1 and "://" in url:
+    # Normalize special characters (@, #, ?, :, /, %, etc.) in URL credentials safely
+    if "://" in url and "@" in url:
         scheme_and_rest, host_part = url.rsplit("@", 1)
         scheme, creds = scheme_and_rest.split("://", 1)
         if ":" in creds:
             user, pw = creds.split(":", 1)
+            encoded_user = quote(unquote(user), safe="")
             encoded_pw = quote(unquote(pw), safe="")
-            url = f"{scheme}://{user}:{encoded_pw}@{host_part}"
+            url = f"{scheme}://{encoded_user}:{encoded_pw}@{host_part}"
     return url
 
 # Environment configuration - Check DATABASE_URL or MYSQL_URL

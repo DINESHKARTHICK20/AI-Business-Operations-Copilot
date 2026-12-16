@@ -37,8 +37,20 @@ if str(PROJECT_ROOT) not in sys.path:
 DEFAULT_TEST_ENV_FILE = PROJECT_ROOT / ".env.test.local"
 EXPECTED_TEST_DB = "bizops_test"
 EXPECTED_TEST_USER = "bizops_test_app"
-FORBIDDEN_USERS = {"root", "bizops_app", "mysql.sys", "mysql.session"}
+AUTHORIZED_TEST_ROLE_PAIRS: Dict[str, Tuple[str, str]] = {
+    "migration_test": ("bizops_test_app", "bizops_test"),
+    "restricted_runtime": ("bizops_test_runtime", "bizops_test"),
+    "restore_verify": ("bizops_restore_app", "bizops_restore_test"),
+}
+FORBIDDEN_USERS = {"root", "bizops_app", "bizops_migrator", "mysql.sys", "mysql.session"}
 FORBIDDEN_STAGING_URLS_PORTS = {5173, 8000}
+_PLACEHOLDER_PW_MARKERS = (
+    "TEST_RUNTIME_PASSWORD",
+    "RESTORE_VERIFY_PASSWORD",
+    "PLACEHOLDER",
+    "CHANGE_ME",
+    "YOUR_",
+)
 
 # Ordered child -> parent so DELETE cleanly respects all foreign keys while keeping alembic_version
 CLEANUP_TABLE_ORDER: Tuple[str, ...] = (
@@ -62,47 +74,59 @@ CLEANUP_TABLE_ORDER: Tuple[str, ...] = (
 
 
 def _normalize_url_password(raw_url: str) -> str:
-    """Safely normalize URL password encoding for special characters without importing backend.database."""
+    """Safely normalize URL username & password encoding for ALL special chars (@ # : / ? % & +)."""
     url = (raw_url or "").strip()
     if url.startswith("mysql://"):
         url = "mysql+pymysql://" + url[len("mysql://"):]
-    if url.count("@") > 1 and "://" in url:
+    if "://" in url and "@" in url:
         scheme_and_rest, host_part = url.rsplit("@", 1)
         scheme, creds = scheme_and_rest.split("://", 1)
         if ":" in creds:
             user, pw = creds.split(":", 1)
+            encoded_user = quote(unquote(user), safe="")
             encoded_pw = quote(unquote(pw), safe="")
-            url = f"{scheme}://{user}:{encoded_pw}@{host_part}"
+            url = f"{scheme}://{encoded_user}:{encoded_pw}@{host_part}"
     return url
 
 
-def _validate_test_url(raw_url: str) -> Tuple[str, str, str, int]:
+def _validate_test_url(raw_url: str, role: str = "migration_test") -> Tuple[str, str, str, int]:
+    if role not in AUTHORIZED_TEST_ROLE_PAIRS:
+        raise RuntimeError(f"ISOLATION ABORT: Unsupported test role '{role}'.")
+    expected_user, expected_db = AUTHORIZED_TEST_ROLE_PAIRS[role]
+
     url = _normalize_url_password(raw_url)
     if not url or not url.startswith("mysql"):
         raise RuntimeError("ISOLATION ABORT: Missing or non-MySQL DATABASE_URL in .env.test.local.")
 
     parsed = urlparse(url)
     user = unquote(parsed.username or "").strip()
+    pw = unquote(parsed.password or "")
     host = (parsed.hostname or "").strip().lower()
     port = int(parsed.port or 3306)
     db_name = parsed.path.lstrip("/").strip()
 
-    if not user or user.lower() in FORBIDDEN_USERS or user != EXPECTED_TEST_USER:
-        raise RuntimeError(f"ISOLATION ABORT: Refusing non-test DB account '{user or '<empty>'}'.")
+    if not user or user.lower() in FORBIDDEN_USERS or user != expected_user:
+        raise RuntimeError(
+            f"ISOLATION ABORT: Refusing non-test DB account '{user or '<empty>'}' for role '{role}' (expected '{expected_user}')."
+        )
+    if not pw or pw.startswith("<") or pw.endswith(">") or any(m in pw.upper() for m in _PLACEHOLDER_PW_MARKERS):
+        raise RuntimeError(f"ISOLATION ABORT: Placeholder or empty password rejected for role '{role}'.")
     if host not in {"localhost", "127.0.0.1"}:
         raise RuntimeError(f"ISOLATION ABORT: Unexpected test MySQL host '{host}'.")
-    if db_name.lower() != EXPECTED_TEST_DB:
-        raise RuntimeError(f"ISOLATION ABORT: Database must be '{EXPECTED_TEST_DB}', got '{db_name or '<empty>'}'.")
+    if db_name.lower() != expected_db:
+        raise RuntimeError(
+            f"ISOLATION ABORT: Database for role '{role}' must be '{expected_db}', got '{db_name or '<empty>'}'."
+        )
     if "bizops_staging" in url.lower():
         raise RuntimeError("ISOLATION ABORT: Forbidden staging identifier found in test DATABASE_URL.")
 
     return url, user, db_name, port
 
 
-def assert_no_unsafe_env_overrides(expected_mode: str = "mysql") -> None:
+def assert_no_unsafe_env_overrides(expected_mode: str = "mysql", role: str = "migration_test") -> None:
     """
     Fail closed BEFORE loading config files or backend modules if process environment
-    carries unsafe staging, root, bizops_app, or mismatched DB overrides.
+    carries unsafe staging, root, bizops_app, bizops_migrator, or mismatched DB overrides.
     """
     if os.environ.get("BIZOPS_ALLOW_ACTIVE_DB", "").strip().lower() in ("1", "true", "yes"):
         raise RuntimeError("ISOLATION ABORT: Active database override forbidden for mutation tests.")
@@ -131,16 +155,16 @@ def assert_no_unsafe_env_overrides(expected_mode: str = "mysql") -> None:
                     raise RuntimeError("ISOLATION ABORT: Refusing active backend/ai_bizops.db override.")
         else:
             try:
-                _validate_test_url(raw_val)
+                _validate_test_url(raw_val, role=role)
             except RuntimeError as exc:
                 raise RuntimeError(f"ISOLATION ABORT: Unsafe environment override in {var_name}: {exc}") from exc
 
 
-def verify_mysql_isolation_live(database_url: str) -> Dict[str, object]:
-    """Connects directly with test credentials to verify active DB and bizops_staging denial."""
-    url, user, db_name, port = _validate_test_url(database_url)
+def verify_mysql_isolation_live(database_url: str, role: str = "migration_test") -> Dict[str, object]:
+    """Connects directly with role credentials to verify active DB, effective grants, and bizops_staging denial."""
+    url, user, db_name, port = _validate_test_url(database_url, role=role)
+    expected_user, expected_db = AUTHORIZED_TEST_ROLE_PAIRS[role]
     parsed = urlparse(url)
-    from urllib.parse import unquote
 
     password = unquote(parsed.password or "")
     host = parsed.hostname or "localhost"
@@ -160,10 +184,13 @@ def verify_mysql_isolation_live(database_url: str) -> Dict[str, object]:
         with conn.cursor() as cur:
             cur.execute("SELECT DATABASE(), CURRENT_USER()")
             actual_db, actual_user = cur.fetchone()
-            if str(actual_db or "").lower() != EXPECTED_TEST_DB:
-                raise RuntimeError(f"ISOLATION ABORT: Connected DB '{actual_db}' != '{EXPECTED_TEST_DB}'.")
+            if str(actual_db or "").lower() != expected_db:
+                raise RuntimeError(f"ISOLATION ABORT: Connected DB '{actual_db}' != '{expected_db}'.")
+            acct_name = str(actual_user or "").split("@", 1)[0]
+            if acct_name != expected_user:
+                raise RuntimeError(f"ISOLATION ABORT: Authenticated account '{actual_user}' != '{expected_user}'.")
 
-            # Confirm bizops_staging is unreachable from test account
+            # Confirm bizops_staging is unreachable from test/restore account
             for probe in ("SHOW TABLES FROM bizops_staging", "SELECT 1 FROM bizops_staging.users LIMIT 1"):
                 try:
                     cur.execute(probe)
@@ -177,13 +204,22 @@ def verify_mysql_isolation_live(database_url: str) -> Dict[str, object]:
             cur.execute("SHOW GRANTS FOR CURRENT_USER()")
             grants = [str(r[0]) for r in cur.fetchall()]
             for g in grants:
-                if "BIZOPS_STAGING" in g.upper():
+                up = g.upper()
+                if "BIZOPS_STAGING" in up:
                     raise RuntimeError(f"ISOLATION ABORT: Grant references bizops_staging: {g}")
-                if " ON *.*" in g.upper() and "USAGE ON *.*" not in g.upper():
+                if " ON *.*" in up and "USAGE ON *.*" not in up:
                     raise RuntimeError(f"ISOLATION ABORT: Global *.* grant detected: {g}")
+                if role == "restricted_runtime":
+                    for forbidden in ("ALL PRIVILEGES", "CREATE ", "ALTER ", "DROP ", "INDEX ", "GRANT OPTION"):
+                        if forbidden in up:
+                            raise RuntimeError(f"ISOLATION ABORT: Restricted runtime grant has excessive privilege ({forbidden.strip()}): {g}")
+                elif role == "restore_verify" and "USAGE ON *.*" not in up:
+                    if "BIZOPS_RESTORE_TEST" not in up and "BIZOPS\\_RESTORE\\_TEST" not in up:
+                        raise RuntimeError(f"ISOLATION ABORT: Restore account grant escapes bizops_restore_test: {g}")
 
         return {
             "isolated": True,
+            "role": role,
             "database": actual_db,
             "account": actual_user,
             "host": host,
@@ -199,12 +235,13 @@ def activate_isolated_mysql_env(
     env_file: Optional[Path] = None,
     verify_live: bool = True,
     verbose: bool = True,
+    role: str = "migration_test",
 ) -> Dict[str, object]:
     """
     Configures os.environ strictly from .env.test.local before backend modules are imported.
     Never loads application .env and always aborts on any isolation uncertainty.
     """
-    assert_no_unsafe_env_overrides("mysql")
+    assert_no_unsafe_env_overrides("mysql", role=role)
 
     env_override = os.environ.get("BIZOPS_TEST_ENV_FILE", "").strip()
     target_env = Path(env_override).resolve() if (env_file is None and env_override) else (env_file or DEFAULT_TEST_ENV_FILE)
@@ -217,7 +254,7 @@ def activate_isolated_mysql_env(
 
     vals = dotenv_values(target_env)
     db_url = str(vals.get("DATABASE_URL") or "").strip()
-    url, user, db_name, port = _validate_test_url(db_url)
+    url, user, db_name, port = _validate_test_url(db_url, role=role)
 
     # Clear alternate URL vars to eliminate stale override vectors
     for k in ("MYSQL_URL", "MYSQL_DATABASE_URL", "DB_PATH"):
@@ -227,7 +264,7 @@ def activate_isolated_mysql_env(
     os.environ["ENVIRONMENT"] = str(vals.get("ENVIRONMENT") or "development")
     os.environ["USE_MYSQL"] = "true"
     os.environ["DB_BACKEND"] = "mysql"
-    os.environ["BIZOPS_ALLOWED_TEST_DB"] = EXPECTED_TEST_DB
+    os.environ["BIZOPS_ALLOWED_TEST_DB"] = db_name
     os.environ["DATABASE_URL"] = url
 
     for key in ("SECRET_KEY", "RATE_LIMIT_SALT", "ADMIN_API_KEY", "ALLOWED_ORIGINS", "CORS_ALLOWED_ORIGINS", "SESSION_COOKIE_SECURE"):
@@ -237,13 +274,14 @@ def activate_isolated_mysql_env(
 
     info: Dict[str, object] = {
         "isolated": True,
+        "role": role,
         "database": db_name,
         "user": user,
         "port": port,
         "env_file": target_env.name,
     }
     if verify_live:
-        info = verify_mysql_isolation_live(url)
+        info = verify_mysql_isolation_live(url, role=role)
 
     if verbose:
         print(
