@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from dotenv import dotenv_values
+import pymysql
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
@@ -327,6 +328,116 @@ def verify_active_runtime_state(
     }
 
 
+def read_gui_password_dialog(
+    account_label: str,
+    *,
+    min_length: int = 12,
+    tk_mod: Any = None,
+) -> str:
+    """Secure local Tkinter password & confirmation dialog (never uses msvcrt or ReadConsoleW).
+
+    Masks characters with '*', supports Ctrl+V / Shift+Insert / Right-click paste, preserves every
+    character verbatim, wipes widgets on exit, and fails closed if GUI initialization fails.
+    """
+    try:
+        tk = tk_mod if tk_mod is not None else __import__("tkinter")
+        root = tk.Tk()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Tkinter GUI initialization failed ({type(exc).__name__}); failing closed without modifying .env."
+        ) from None
+
+    result: Dict[str, Optional[str]] = {"password": None, "cancelled": "1"}
+    try:
+        root.title("MySQL Runtime Credential Update")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+
+        frame = tk.Frame(root, padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+
+        tk.Label(
+            frame,
+            text=f"Enter rotated MySQL password for:\n{account_label}",
+            justify="left",
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        tk.Label(frame, text="Password:").grid(row=1, column=0, sticky="w", pady=4)
+        entry1 = tk.Entry(frame, show="*", width=36)
+        entry1.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+        tk.Label(frame, text="Confirm password:").grid(row=2, column=0, sticky="w", pady=4)
+        entry2 = tk.Entry(frame, show="*", width=36)
+        entry2.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+        len_var = tk.StringVar(value="Entered length: 0 characters")
+        status_var = tk.StringVar(value="")
+        tk.Label(frame, textvariable=len_var, fg="#475569", font=("Segoe UI", 9)).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        )
+        tk.Label(frame, textvariable=status_var, fg="#b91c1c", font=("Segoe UI", 9)).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(2, 8)
+        )
+
+        def _update_len(_event=None):
+            len_var.set(f"Entered length: {len(entry1.get())} characters")
+
+        def _attach_paste_menu(widget):
+            menu = tk.Menu(widget, tearoff=0)
+            menu.add_command(label="Paste", command=lambda: (widget.event_generate("<<Paste>>"), widget.after(10, _update_len)))
+            menu.add_command(label="Clear", command=lambda: (widget.delete(0, "end"), _update_len()))
+            widget.bind("<Button-3>", lambda ev: menu.tk_popup(ev.x_root, ev.y_root))
+            widget.bind("<KeyRelease>", _update_len)
+            widget.bind("<<Paste>>", lambda _ev: widget.after(10, _update_len))
+
+        _attach_paste_menu(entry1)
+        _attach_paste_menu(entry2)
+
+        def _on_ok(_event=None):
+            p1 = entry1.get()
+            p2 = entry2.get()
+            if len(p1) < min_length or not p1.strip():
+                status_var.set(f"Password must be at least {min_length} non-whitespace characters.")
+                return
+            if p1 != p2:
+                status_var.set("Passwords do not match. Re-enter both fields.")
+                entry2.delete(0, "end")
+                return
+            result["password"] = p1
+            result["cancelled"] = None
+            entry1.delete(0, "end")
+            entry2.delete(0, "end")
+            root.destroy()
+
+        def _on_cancel(_event=None):
+            entry1.delete(0, "end")
+            entry2.delete(0, "end")
+            result["password"] = None
+            result["cancelled"] = "1"
+            root.destroy()
+
+        btn_row = tk.Frame(frame)
+        btn_row.grid(row=5, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        tk.Button(btn_row, text="Cancel", width=10, command=_on_cancel).pack(side="right", padx=(6, 0))
+        tk.Button(btn_row, text="Verify & Save", width=14, command=_on_ok).pack(side="right")
+
+        root.protocol("WM_DELETE_WINDOW", _on_cancel)
+        root.bind("<Escape>", _on_cancel)
+        root.bind("<Return>", _on_ok)
+        entry1.focus_set()
+        root.mainloop()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    if result["cancelled"] is not None or result["password"] is None:
+        raise KeyboardInterrupt("GUI password prompt cancelled by operator.")
+    return result["password"]
+
+
 def rotate_active_env_password_interactive(
     *,
     env_path: Path = ENV_PATH,
@@ -335,29 +446,52 @@ def rotate_active_env_password_interactive(
     expected_sha256: str = DEFAULT_RECOVERY_SHA256,
     passphrase_reader: Optional[Callable[[str], str]] = None,
     paste_safe_no_echo: bool = False,
+    gui_password: bool = False,
     expected_db: str = "bizops_staging",
     expected_user: str = "bizops_app",
+    expected_host: str = "localhost",
+    expected_port: int = 3306,
     forbidden_dbs: tuple[str, ...] = ("bizops_test", "bizops_restore_test", "mysql"),
     skip_baseline_integrity: bool = False,
 ) -> Dict[str, Any]:
-    """Prompt locally for rotated bizops_app password, test connectivity + DML-only grants BEFORE
-    updating `.env` cleanly with URL-encoded password & ACL lock, then run full verification."""
+    """Prompt locally for rotated bizops_app password, test direct PyMySQL + URL.create() + DML-only
+    grants BEFORE atomically updating `.env` with URL-encoded password & ACL lock, then verify."""
     if not env_path.exists():
         raise FileNotFoundError(f"Active .env not found: {env_path}")
 
     env_map = dotenv_values(env_path)
     raw_old = (env_map.get("DATABASE_URL") or "").strip()
-    _, _, host, port, db_name = _build_safe_mysql_target(raw_old)
+    _, parsed_user, host, port, db_name = _build_safe_mysql_target(raw_old)
     if db_name != expected_db:
         raise RuntimeError(f"Refusing update: active .env targets '{db_name}', expected '{expected_db}'")
+    if parsed_user != expected_user:
+        raise RuntimeError(f"Refusing update: active .env user '{parsed_user}', expected '{expected_user}'")
+    if host != expected_host or port != expected_port:
+        raise RuntimeError(f"Refusing update: active .env target '{host}:{port}' != '{expected_host}:{expected_port}'")
 
-    reader = passphrase_reader or (lambda p: read_secure_password(p, paste_safe_no_echo=paste_safe_no_echo))
-    pw1 = reader(f"Enter new rotated password for MySQL '{expected_user}@{host}' (min 12 chars): ")
-    if len(pw1) < 12 or not pw1.strip():
-        raise ValueError("Password must be at least 12 non-empty characters.")
-    pw2 = reader(f"Confirm new password for MySQL '{expected_user}@{host}': ")
-    if pw1 != pw2:
-        raise ValueError("Passwords do not match; .env was NOT modified.")
+    if passphrase_reader is not None:
+        pw1 = passphrase_reader(f"Enter new rotated password for MySQL '{expected_user}@{host}' (min 12 chars): ")
+        if len(pw1) < 12 or not pw1.strip():
+            raise ValueError("Password must be at least 12 non-empty characters.")
+        pw2 = passphrase_reader(f"Confirm new password for MySQL '{expected_user}@{host}': ")
+        if pw1 != pw2:
+            raise ValueError("Passwords do not match; .env was NOT modified.")
+    elif gui_password:
+        pw1 = read_gui_password_dialog(f"{expected_user}@{host}:{port}/{expected_db}")
+        pw2 = pw1
+    else:
+        pw1 = read_secure_password(
+            f"Enter new rotated password for MySQL '{expected_user}@{host}' (min 12 chars): ",
+            paste_safe_no_echo=paste_safe_no_echo,
+        )
+        if len(pw1) < 12 or not pw1.strip():
+            raise ValueError("Password must be at least 12 non-empty characters.")
+        pw2 = read_secure_password(
+            f"Confirm new password for MySQL '{expected_user}@{host}': ",
+            paste_safe_no_echo=paste_safe_no_echo,
+        )
+        if pw1 != pw2:
+            raise ValueError("Passwords do not match; .env was NOT modified.")
 
     enc_pw = urllib.parse.quote(pw1, safe="")
     candidate_raw_url = f"mysql+pymysql://{expected_user}:{enc_pw}@{host}:{port}/{expected_db}"
@@ -370,39 +504,74 @@ def rotate_active_env_password_interactive(
         database=expected_db,
     )
     pw_fragments_to_scrub = (pw1, enc_pw)
-    pw1 = ""
-    pw2 = ""
-    del enc_pw
 
-    test_eng = create_engine(sa_url)
+    # Task 2a: Direct PyMySQL authentication bypassing ALL URL parsing
+    direct_auth_ok = False
+    sqlalchemy_auth_ok = False
     try:
-        with test_eng.connect() as conn:
-            conn_db, conn_user = conn.execute(text("SELECT DATABASE(), CURRENT_USER()")).fetchone()
-            if str(conn_db or "") != expected_db or str(conn_user or "").split("@", 1)[0] != expected_user:
-                raise RuntimeError(f"Connected identity mismatch before .env write: {conn_user} / {conn_db}")
-            grants = [str(r[0]) for r in conn.execute(text("SHOW GRANTS FOR CURRENT_USER()")).fetchall()]
-        _validate_dml_only_grants(grants, expected_db=expected_db, expected_user=expected_user)
-    except Exception as exc:
-        msg = _redact_credentials(str(exc))
-        for frag in pw_fragments_to_scrub:
-            if frag:
-                msg = msg.replace(frag, "***")
-        hint = ""
-        if "1045" in msg or "Access denied" in msg:
-            hint = " If clipboard paste dropped characters in terminal msvcrt, retry with --paste-safe."
-        raise RuntimeError(
-            f"Pre-write verification failed (active .env was NOT modified): {msg}{hint}"
-        ) from None
+        try:
+            direct_conn = pymysql.connect(
+                host=host,
+                port=port,
+                user=expected_user,
+                password=pw1,
+                database=expected_db,
+                charset="utf8mb4",
+                connect_timeout=10,
+            )
+            try:
+                with direct_conn.cursor() as cur:
+                    cur.execute("SELECT DATABASE(), CURRENT_USER()")
+                    d_db, d_user = cur.fetchone()
+                    if str(d_db or "") != expected_db or str(d_user or "").split("@", 1)[0] != expected_user:
+                        raise RuntimeError(f"Direct PyMySQL target mismatch: {d_user} / {d_db}")
+                direct_auth_ok = True
+            finally:
+                direct_conn.close()
+        except Exception as exc:
+            msg = _redact_credentials(str(exc))
+            for frag in pw_fragments_to_scrub:
+                if frag:
+                    msg = msg.replace(frag, "***")
+            hint = ""
+            if ("1045" in msg or "Access denied" in msg) and not gui_password:
+                hint = " Retry with --gui-password if terminal input altered pasted characters."
+            raise RuntimeError(
+                f"Direct PyMySQL auth failed for {expected_user}@{host}:{port}/{expected_db} (active .env NOT modified): {msg}{hint}"
+            ) from None
+
+        # Task 2b: Compare against SQLAlchemy URL.create() + DML-only grant validation
+        test_eng = create_engine(sa_url)
+        try:
+            with test_eng.connect() as conn:
+                conn_db, conn_user = conn.execute(text("SELECT DATABASE(), CURRENT_USER()")).fetchone()
+                if str(conn_db or "") != expected_db or str(conn_user or "").split("@", 1)[0] != expected_user:
+                    raise RuntimeError(f"SQLAlchemy URL.create() mismatch before .env write: {conn_user} / {conn_db}")
+                grants = [str(r[0]) for r in conn.execute(text("SHOW GRANTS FOR CURRENT_USER()")).fetchall()]
+            _validate_dml_only_grants(grants, expected_db=expected_db, expected_user=expected_user)
+            sqlalchemy_auth_ok = True
+        except Exception as exc:
+            msg = _redact_credentials(str(exc))
+            for frag in pw_fragments_to_scrub:
+                if frag:
+                    msg = msg.replace(frag, "***")
+            raise RuntimeError(
+                f"SQLAlchemy URL.create() check failed after direct PyMySQL auth succeeded (active .env NOT modified): {msg}"
+            ) from None
+        finally:
+            test_eng.dispose()
     finally:
+        pw1 = ""
+        pw2 = ""
+        del enc_pw
         pw_fragments_to_scrub = ("", "")
-        test_eng.dispose()
 
     original_text = env_path.read_text(encoding="utf-8")
     new_text = _update_env_database_url_text(original_text, candidate_raw_url)
     del candidate_raw_url
     _atomic_write_restricted_env(env_path, new_text)
 
-    return verify_active_runtime_state(
+    res = verify_active_runtime_state(
         baseline_path=baseline_path,
         backup_path=backup_path,
         expected_sha256=expected_sha256,
@@ -412,12 +581,20 @@ def rotate_active_env_password_interactive(
         forbidden_dbs=forbidden_dbs,
         skip_baseline_integrity=skip_baseline_integrity,
     )
+    res["auth_comparison"] = {
+        "target": f"{expected_user}@{host}:{port}/{expected_db}",
+        "direct_pymysql_auth": direct_auth_ok,
+        "sqlalchemy_url_create_auth": sqlalchemy_auth_ok,
+        "input_mode": "gui_tkinter" if (gui_password and passphrase_reader is None) else ("paste_safe_no_echo" if paste_safe_no_echo else "getpass_or_reader"),
+    }
+    return res
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Configure & verify Phase 4 active runtime MySQL credentials cleanly")
     parser.add_argument("--verify-only", action="store_true", help="Verify active .env runtime permissions, DDL denial & integrity without editing .env")
-    parser.add_argument("--paste-safe", action="store_true", help="Use native Win32 echo-off ReadConsoleW line input (recommended when pasting generated passwords)")
+    parser.add_argument("--gui-password", action="store_true", help="Use local masked Tkinter GUI password dialog with clipboard paste")
+    parser.add_argument("--paste-safe", action="store_true", help="Use native Win32 echo-off ReadConsoleW line input (when pasting in console)")
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="Maintenance Phase 1 baseline JSON path")
     parser.add_argument("--backup", type=Path, default=DEFAULT_RECOVERY_BACKUP, help="Verified recovery .sql.enc path")
     parser.add_argument("--expected-sha256", default=DEFAULT_RECOVERY_SHA256, help="Expected SHA-256 of --backup")
@@ -436,6 +613,7 @@ def main() -> int:
                 backup_path=args.backup,
                 expected_sha256=args.expected_sha256,
                 paste_safe_no_echo=args.paste_safe,
+                gui_password=args.gui_password,
             )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("status") == "PASS" else 1
