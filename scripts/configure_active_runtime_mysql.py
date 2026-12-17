@@ -25,7 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.configure_test_mysql import read_masked_password
+from scripts.configure_test_mysql import read_secure_password
 from scripts.mysql_backup_restore import _restrict_windows_acl
 from scripts.run_active_migration_008_to_011 import (
     _build_safe_mysql_target,
@@ -334,6 +334,7 @@ def rotate_active_env_password_interactive(
     backup_path: Path = DEFAULT_RECOVERY_BACKUP,
     expected_sha256: str = DEFAULT_RECOVERY_SHA256,
     passphrase_reader: Optional[Callable[[str], str]] = None,
+    paste_safe_no_echo: bool = False,
     expected_db: str = "bizops_staging",
     expected_user: str = "bizops_app",
     forbidden_dbs: tuple[str, ...] = ("bizops_test", "bizops_restore_test", "mysql"),
@@ -350,7 +351,7 @@ def rotate_active_env_password_interactive(
     if db_name != expected_db:
         raise RuntimeError(f"Refusing update: active .env targets '{db_name}', expected '{expected_db}'")
 
-    reader = passphrase_reader or read_masked_password
+    reader = passphrase_reader or (lambda p: read_secure_password(p, paste_safe_no_echo=paste_safe_no_echo))
     pw1 = reader(f"Enter new rotated password for MySQL '{expected_user}@{host}' (min 12 chars): ")
     if len(pw1) < 12 or not pw1.strip():
         raise ValueError("Password must be at least 12 non-empty characters.")
@@ -386,8 +387,11 @@ def rotate_active_env_password_interactive(
         for frag in pw_fragments_to_scrub:
             if frag:
                 msg = msg.replace(frag, "***")
+        hint = ""
+        if "1045" in msg or "Access denied" in msg:
+            hint = " If clipboard paste dropped characters in terminal msvcrt, retry with --paste-safe."
         raise RuntimeError(
-            f"Pre-write verification failed (active .env was NOT modified): {msg}"
+            f"Pre-write verification failed (active .env was NOT modified): {msg}{hint}"
         ) from None
     finally:
         pw_fragments_to_scrub = ("", "")
@@ -413,6 +417,7 @@ def rotate_active_env_password_interactive(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Configure & verify Phase 4 active runtime MySQL credentials cleanly")
     parser.add_argument("--verify-only", action="store_true", help="Verify active .env runtime permissions, DDL denial & integrity without editing .env")
+    parser.add_argument("--paste-safe", action="store_true", help="Use native Win32 echo-off ReadConsoleW line input (recommended when pasting generated passwords)")
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="Maintenance Phase 1 baseline JSON path")
     parser.add_argument("--backup", type=Path, default=DEFAULT_RECOVERY_BACKUP, help="Verified recovery .sql.enc path")
     parser.add_argument("--expected-sha256", default=DEFAULT_RECOVERY_SHA256, help="Expected SHA-256 of --backup")
@@ -430,6 +435,7 @@ def main() -> int:
                 baseline_path=args.baseline,
                 backup_path=args.backup,
                 expected_sha256=args.expected_sha256,
+                paste_safe_no_echo=args.paste_safe,
             )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("status") == "PASS" else 1
