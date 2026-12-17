@@ -23,8 +23,13 @@ target_metadata = Base.metadata
 
 
 def get_url():
-    """Returns database URL from environment or alembic config."""
-    db_url = normalize_database_url(os.environ.get("DATABASE_URL") or os.environ.get("MYSQL_URL") or "")
+    """Returns database URL from transient migration env override, environment, or alembic config."""
+    db_url = normalize_database_url(
+        os.environ.get("ALEMBIC_DATABASE_URL")
+        or os.environ.get("DATABASE_URL")
+        or os.environ.get("MYSQL_URL")
+        or ""
+    )
     if db_url:
         return db_url
     return config.get_main_option("sqlalchemy.url")
@@ -56,6 +61,24 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+
+    expected_db = (os.environ.get("ALEMBIC_EXPECTED_DB") or "").strip()
+    expected_user = (os.environ.get("ALEMBIC_EXPECTED_USER") or "").strip()
+    if expected_db or expected_user:
+        from sqlalchemy import text as sa_text
+        with connectable.connect() as check_conn:
+            actual_db, actual_user_host = check_conn.execute(
+                sa_text("SELECT DATABASE(), CURRENT_USER()")
+            ).fetchone()
+            actual_user = str(actual_user_host or "").split("@", 1)[0]
+            if expected_db and str(actual_db or "") != expected_db:
+                raise RuntimeError(
+                    f"ALEMBIC SAFETY ABORT: Connected database '{actual_db}' != expected '{expected_db}'"
+                )
+            if expected_user and actual_user != expected_user:
+                raise RuntimeError(
+                    f"ALEMBIC SAFETY ABORT: Connected account '{actual_user}' != expected '{expected_user}'"
+                )
 
     with connectable.connect() as connection:
         context.configure(
