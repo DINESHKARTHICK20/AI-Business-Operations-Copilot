@@ -14,10 +14,14 @@ Security Guarantees:
 """
 
 import argparse
+import ctypes
+import getpass
+import inspect as py_inspect
 import os
 import secrets
 import stat
 import sys
+import warnings
 from pathlib import Path
 from typing import Callable, List, Optional, TextIO
 from urllib.parse import quote
@@ -165,37 +169,110 @@ def verify_and_write_env(host: str, port: int, database: str, user: str, passwor
         conn.close()
 
 
+def read_win32_console_noecho(prompt: str) -> str:
+    """Paste-safe Windows Console input using Win32 ReadConsoleW with ENABLE_ECHO_INPUT disabled.
+
+    Reads the full OS line buffer (lossless for clipboard paste and all special characters).
+    Fails closed if no interactive Win32 console input handle is attached.
+    """
+    if os.name != "nt" or not hasattr(ctypes, "windll"):
+        return read_secure_password(prompt)
+    if sys.stdin is not sys.__stdin__ or not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+        raise RuntimeError("Secure interactive console input is unavailable (non-TTY stdin); refusing insecure fallback.")
+
+    kernel32 = ctypes.windll.kernel32
+    STD_INPUT_HANDLE = -10
+    ENABLE_ECHO_INPUT = 0x0004
+    ENABLE_LINE_INPUT = 0x0002
+    ENABLE_PROCESSED_INPUT = 0x0001
+
+    h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+    old_mode = ctypes.c_uint32()
+    if not kernel32.GetConsoleMode(h_stdin, ctypes.byref(old_mode)):
+        raise RuntimeError("Secure Win32 console mode is unavailable; failing closed.")
+
+    new_mode = (old_mode.value & ~ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT
+    if not kernel32.SetConsoleMode(h_stdin, new_mode):
+        raise RuntimeError("Could not disable console echo securely; failing closed.")
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    buf_len = 4096
+    buf = ctypes.create_unicode_buffer(buf_len)
+    chars_read = ctypes.c_uint32()
+    try:
+        ok = kernel32.ReadConsoleW(h_stdin, buf, buf_len, ctypes.byref(chars_read), None)
+        if not ok:
+            raise RuntimeError("Win32 ReadConsoleW failed while reading secret.")
+        raw = buf.value[: chars_read.value]
+    finally:
+        kernel32.SetConsoleMode(h_stdin, old_mode.value)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+    if "\x03" in raw:
+        raise KeyboardInterrupt
+    return raw.rstrip("\r\n")
+
+
+def read_secure_password(
+    prompt: str,
+    *,
+    paste_safe_no_echo: bool = False,
+) -> str:
+    """Read a password securely via Python's standard getpass.getpass(), failing closed if no TTY.
+
+    - Uses standard library `getpass.getpass(prompt, echo_char='*')` when supported (Python 3.14+).
+    - Zero custom character-discarding (`\\x00`/`\\xe0`/`ord < 32`) filtering.
+    - Fails closed if `stdin` is non-interactive, redirected, or triggers `GetPassWarning`.
+    - Optional `paste_safe_no_echo=True` uses Win32 ReadConsoleW with echo disabled for paste fidelity.
+    """
+    if paste_safe_no_echo and os.name == "nt":
+        return read_win32_console_noecho(prompt)
+
+    if sys.stdin is not sys.__stdin__ or not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+        raise RuntimeError(
+            "Secure interactive terminal input is unavailable (non-TTY or redirected stdin); refusing insecure fallback."
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            sig = py_inspect.signature(getpass.getpass)
+            if "echo_char" in sig.parameters:
+                return getpass.getpass(prompt, echo_char="*")
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning as exc:
+            raise RuntimeError("Secure terminal echo control is unavailable; failing closed.") from exc
+
+
 def _read_chars_masked(
     getwch_fn: Callable[[], str],
     out_stream: TextIO,
     has_extended_prefix: bool = True,
 ) -> str:
-    """Read keystrokes via getwch_fn, echoing '*' per accepted char and supporting Backspace/Enter/Ctrl+C."""
+    """Test-only helper retained strictly for deterministic getwch_fn unit test injection."""
     chars: List[str] = []
     while True:
         ch = getwch_fn()
         if not ch:
             raise EOFError("Unexpected end of input while reading password.")
-        if ch in ("\x03",):  # Ctrl+C
+        if ch in ("\x03",):
             raise KeyboardInterrupt
-        if ch in ("\x04", "\x1a"):  # Ctrl+D / Ctrl+Z
+        if ch in ("\x04", "\x1a"):
             raise EOFError("Password input cancelled via EOF.")
         if ch in ("\r", "\n"):
             out_stream.write("\n")
             out_stream.flush()
             return "".join(chars)
         if has_extended_prefix and ch in ("\x00", "\xe0"):
-            # Consume extended scan code (arrows, F-keys, Home/End/Delete) so nothing leaks into password.
             getwch_fn()
             continue
-        if ch in ("\x08", "\x7f"):  # Backspace / DEL
+        if ch in ("\x08", "\x7f"):
             if chars:
                 chars.pop()
                 out_stream.write("\b \b")
                 out_stream.flush()
-            continue
-        if ord(ch) < 32:
-            # Ignore other non-printable ASCII control characters cleanly.
             continue
         chars.append(ch)
         out_stream.write("*")
@@ -208,45 +285,16 @@ def read_masked_password(
     getwch_fn: Optional[Callable[[], str]] = None,
     in_stream: Optional[TextIO] = None,
     out_stream: Optional[TextIO] = None,
+    paste_safe_no_echo: bool = False,
 ) -> str:
-    """
-    Windows PowerShell & POSIX compatible masked password prompt displaying '*' per character.
-    Never displays raw characters, never uses shell history, and handles special chars & Ctrl+C.
-    """
-    out = out_stream if out_stream is not None else sys.stdout
-    inp = in_stream if in_stream is not None else sys.stdin
-
-    out.write(prompt)
-    out.flush()
-
+    """Secure password prompt delegating interactive entry to standard getpass.getpass() (fail-closed)."""
     if getwch_fn is not None:
+        out = out_stream if out_stream is not None else sys.stdout
+        out.write(prompt)
+        out.flush()
         return _read_chars_masked(getwch_fn, out, has_extended_prefix=True)
 
-    if msvcrt is not None and inp is sys.stdin and hasattr(inp, "isatty") and inp.isatty():
-        return _read_chars_masked(msvcrt.getwch, out, has_extended_prefix=True)
-
-    if hasattr(inp, "isatty") and inp.isatty():
-        try:
-            import termios
-            import tty
-        except ImportError:
-            pass
-        else:  # pragma: no cover - POSIX interactive terminal fallback
-            fd = inp.fileno()
-            old_settings = termios.tcgetattr(fd)
-            try:
-                tty.setraw(fd)
-                return _read_chars_masked(lambda: inp.read(1), out, has_extended_prefix=False)
-            finally:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-    # Non-interactive pipe fallback (no echo)
-    line = inp.readline()
-    out.write("\n")
-    out.flush()
-    if line == "":
-        raise EOFError("No password provided on standard input.")
-    return line.rstrip("\r\n")
+    return read_secure_password(prompt, paste_safe_no_echo=paste_safe_no_echo)
 
 
 def configure_role_urls_locally(host: str, port: int) -> int:
