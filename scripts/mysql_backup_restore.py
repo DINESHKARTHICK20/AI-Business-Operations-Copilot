@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -35,6 +36,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 MYSQL_BIN_DEFAULT = Path(r"C:\Program Files\MySQL\MySQL Server 8.0\bin")
 ENC_MAGIC = b"BIZOPS_ENC_V1\x00"
+
+
+class BackupChecksumError(RuntimeError):
+    """Raised when encrypted backup SHA-256 or archive header integrity verification fails."""
+
+
+class BackupAuthenticationError(RuntimeError):
+    """Raised when AES-256-GCM authentication tag verification fails during decryption."""
 
 
 def _find_mysql_tool(name: str) -> str:
@@ -61,7 +70,8 @@ def _restrict_windows_acl(path: Path) -> None:
 
 
 def _create_temp_cnf(url: str) -> tuple[Path, Path, str, str, int]:
-    parsed = urllib.parse.urlparse(url)
+    from backend.database import normalize_database_url
+    parsed = urllib.parse.urlparse(normalize_database_url(url))
     host = parsed.hostname or "localhost"
     port = int(parsed.port or 3306)
     user = urllib.parse.unquote(parsed.username or "")
@@ -133,13 +143,21 @@ def encrypt_backup_file(src_sql: Path, dst_enc: Path, passphrase: str) -> str:
 def decrypt_backup_to_temp(src_enc: Path, out_dir: Path, passphrase: str) -> Path:
     blob = src_enc.read_bytes()
     if not blob.startswith(ENC_MAGIC):
-        raise ValueError(f"Unrecognized encrypted backup header in {src_enc.name}")
+        raise BackupChecksumError(f"Unrecognized encrypted backup header in {src_enc.name}")
+    min_len = len(ENC_MAGIC) + 16 + 12 + 16
+    if len(blob) < min_len:
+        raise BackupChecksumError(f"Truncated encrypted backup archive {src_enc.name}: expected >= {min_len} bytes, got {len(blob)}")
     offset = len(ENC_MAGIC)
     salt = blob[offset : offset + 16]
     nonce = blob[offset + 16 : offset + 28]
     ciphertext = blob[offset + 28 :]
     key = _derive_enc_key(passphrase, salt)
-    plaintext = AESGCM(key).decrypt(nonce, ciphertext, ENC_MAGIC)
+    try:
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, ENC_MAGIC)
+    except InvalidTag as exc:
+        raise BackupAuthenticationError(
+            "AES-256-GCM authentication tag verification failed (header format valid; key derivation or authenticated tag did not match)."
+        ) from exc
     out_sql = out_dir / "decrypted_restore.sql"
     out_sql.write_bytes(plaintext)
     _restrict_windows_acl(out_sql)
@@ -310,7 +328,9 @@ def restore_mysql_backup(
             if expected_sha256:
                 actual_enc_sha = compute_sha256(backup_path)
                 if actual_enc_sha.lower() != expected_sha256.lower():
-                    raise RuntimeError("Encrypted backup SHA-256 verification failed.")
+                    raise BackupChecksumError(
+                        "Encrypted backup SHA-256 verification failed: archive file does not match recorded checksum."
+                    )
             sql_file = decrypt_backup_to_temp(backup_path, tmp_dir, decrypt_passphrase)
             verify_sql_dump_file(sql_file)
         else:
@@ -524,7 +544,17 @@ def verify_phase2_encrypted_restore(
     expected_enc_sha = enc_sha_path.read_text(encoding="utf-8").strip().split()[0]
     actual_enc_sha = compute_sha256(enc_path)
     if actual_enc_sha.lower() != expected_enc_sha.lower():
-        raise RuntimeError(f"Encrypted backup SHA-256 mismatch: {actual_enc_sha} != {expected_enc_sha}")
+        return {
+            "status": "FAILED",
+            "phase": "phase2_encrypted_restore_verification",
+            "error_type": "SHA256_CHECKSUM_MISMATCH",
+            "checksum_verified": False,
+            "auth_tag_verified": None,
+            "backup_file": str(enc_path.relative_to(PROJECT_ROOT)) if enc_path.is_relative_to(PROJECT_ROOT) else str(enc_path),
+            "expected_sha256": expected_enc_sha,
+            "actual_sha256": actual_enc_sha,
+            "message": "Encrypted archive SHA-256 verification failed: archive file does not match its recorded checksum (post-backup corruption or modification detected).",
+        }
 
     pre = json.loads(base_path.read_text(encoding="utf-8"))
     if pre.get("alembic_revision") != "008_remove_legacy_password":
@@ -547,6 +577,7 @@ def verify_phase2_encrypted_restore(
     diffs: dict = {}
     unicode_checks: dict = {}
     restored_summary: dict = {}
+    auth_error: Optional[dict] = None
     cleanup_tables_remaining = -1
 
     try:
@@ -556,80 +587,104 @@ def verify_phase2_encrypted_restore(
                 conn.execute(text(f"DROP TABLE IF EXISTS `{r[0]}`"))
             conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
 
-        restore_mysql_backup(
-            restore_url,
-            enc_path,
-            expected_sha256=expected_enc_sha,
-            decrypt_passphrase=passphrase,
-            allow_active_staging_restore=False,
-        )
-        passphrase = ""
-
-        restored_base = capture_db_baseline(restore_eng)
-        if restored_base.get("database") != restore_db:
-            raise AssertionError(f"Expected restored database '{restore_db}', got '{restored_base.get('database')}'")
-
-        parity_ok, diffs = compare_db_baselines(pre, restored_base)
-        if not parity_ok:
-            raise AssertionError(f"Restored database parity failure: {json.dumps(diffs)}")
-
-        schema_info = restored_base.get("schema") or {}
-        if schema_info.get("total_tables") != 16 or schema_info.get("data_tables") != 15:
-            raise AssertionError(
-                f"Expected 16 total / 15 data tables, got {schema_info.get('total_tables')} / {schema_info.get('data_tables')}"
+        try:
+            restore_mysql_backup(
+                restore_url,
+                enc_path,
+                expected_sha256=expected_enc_sha,
+                decrypt_passphrase=passphrase,
+                allow_active_staging_restore=False,
             )
-
-        with restore_eng.connect() as conn:
-            tbl_status = conn.execute(text("SHOW TABLE STATUS")).fetchall()
-            non_utf8_tables = [
-                str(r[0]) for r in tbl_status if not str(r[14] or "").lower().startswith("utf8mb4")
-            ]
-            # Aggregate length comparison validates UTF-8 multibyte character storage with zero PII output
-            mb_queries = {
-                "users_company": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(company)), 0), COALESCE(SUM(OCTET_LENGTH(company)), 0) FROM users",
-                "customers_name": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(name)), 0), COALESCE(SUM(OCTET_LENGTH(name)), 0) FROM customers",
-                "products_name": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(name)), 0), COALESCE(SUM(OCTET_LENGTH(name)), 0) FROM products",
-                "invoices_items": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(items)), 0), COALESCE(SUM(OCTET_LENGTH(items)), 0) FROM invoices",
-                "notifications_title": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(title)), 0), COALESCE(SUM(OCTET_LENGTH(title)), 0) FROM notifications",
+        except BackupChecksumError as exc:
+            auth_error = {
+                "error_type": "ARCHIVE_INTEGRITY_FAILED",
+                "checksum_verified": False,
+                "auth_tag_verified": None,
+                "message": str(exc),
             }
-            col_utf8 = {}
-            for key_name, q_str in mb_queries.items():
-                cnt_r, clen, olen = conn.execute(text(q_str)).fetchone()
-                assert int(olen or 0) >= int(clen or 0), f"Invalid UTF-8 lengths for {key_name}"
-                col_utf8[key_name] = {
-                    "rows": int(cnt_r or 0),
-                    "char_len": int(clen or 0),
-                    "octet_len": int(olen or 0),
-                    "multibyte_delta": int(olen or 0) - int(clen or 0),
+        except BackupAuthenticationError:
+            auth_error = {
+                "error_type": "AES_GCM_AUTHENTICATION_FAILED",
+                "checksum_verified": True,
+                "auth_tag_verified": False,
+                "message": (
+                    "Encrypted archive SHA-256 checksum matches (file is intact since backup creation), "
+                    "but AES-256-GCM authentication tag verification failed. This indicates the derived "
+                    "decryption key did not authenticate the archive — possible causes include passphrase mismatch "
+                    "(character, case, leading/trailing whitespace, or keyboard/paste entry difference) or archive "
+                    "mismatch against its checksum."
+                ),
+            }
+        finally:
+            passphrase = ""
+
+        if auth_error is None:
+            restored_base = capture_db_baseline(restore_eng)
+        if auth_error is None:
+            if restored_base.get("database") != restore_db:
+                raise AssertionError(f"Expected restored database '{restore_db}', got '{restored_base.get('database')}'")
+
+            parity_ok, diffs = compare_db_baselines(pre, restored_base)
+            if not parity_ok:
+                raise AssertionError(f"Restored database parity failure: {json.dumps(diffs)}")
+
+            schema_info = restored_base.get("schema") or {}
+            if schema_info.get("total_tables") != 16 or schema_info.get("data_tables") != 15:
+                raise AssertionError(
+                    f"Expected 16 total / 15 data tables, got {schema_info.get('total_tables')} / {schema_info.get('data_tables')}"
+                )
+
+            with restore_eng.connect() as conn:
+                tbl_status = conn.execute(text("SHOW TABLE STATUS")).fetchall()
+                non_utf8_tables = [
+                    str(r[0]) for r in tbl_status if not str(r[14] or "").lower().startswith("utf8mb4")
+                ]
+                # Aggregate length comparison validates UTF-8 multibyte character storage with zero PII output
+                mb_queries = {
+                    "users_company": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(company)), 0), COALESCE(SUM(OCTET_LENGTH(company)), 0) FROM users",
+                    "customers_name": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(name)), 0), COALESCE(SUM(OCTET_LENGTH(name)), 0) FROM customers",
+                    "products_name": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(name)), 0), COALESCE(SUM(OCTET_LENGTH(name)), 0) FROM products",
+                    "invoices_items": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(items)), 0), COALESCE(SUM(OCTET_LENGTH(items)), 0) FROM invoices",
+                    "notifications_title": "SELECT COUNT(*), COALESCE(SUM(CHAR_LENGTH(title)), 0), COALESCE(SUM(OCTET_LENGTH(title)), 0) FROM notifications",
                 }
-            unicode_checks = {
-                "all_tables_utf8mb4": len(non_utf8_tables) == 0,
-                "non_utf8_tables": non_utf8_tables,
-                "multibyte_verified_columns": col_utf8,
-            }
-            if non_utf8_tables:
-                raise AssertionError(f"Non-utf8mb4 tables detected after restore: {non_utf8_tables}")
+                col_utf8 = {}
+                for key_name, q_str in mb_queries.items():
+                    cnt_r, clen, olen = conn.execute(text(q_str)).fetchone()
+                    assert int(olen or 0) >= int(clen or 0), f"Invalid UTF-8 lengths for {key_name}"
+                    col_utf8[key_name] = {
+                        "rows": int(cnt_r or 0),
+                        "char_len": int(clen or 0),
+                        "octet_len": int(olen or 0),
+                        "multibyte_delta": int(olen or 0) - int(clen or 0),
+                    }
+                unicode_checks = {
+                    "all_tables_utf8mb4": len(non_utf8_tables) == 0,
+                    "non_utf8_tables": non_utf8_tables,
+                    "multibyte_verified_columns": col_utf8,
+                }
+                if non_utf8_tables:
+                    raise AssertionError(f"Non-utf8mb4 tables detected after restore: {non_utf8_tables}")
 
-        restored_summary = {
-            "database": restored_base.get("database"),
-            "alembic_revision": restored_base.get("alembic_revision"),
-            "total_tables": schema_info.get("total_tables"),
-            "data_tables": schema_info.get("data_tables"),
-            "total_foreign_keys": schema_info.get("total_foreign_keys"),
-            "total_indexes": schema_info.get("total_indexes"),
-            "counts": restored_base.get("counts"),
-            "total_core_records": restored_base.get("total_core_records"),
-            "financial": restored_base.get("financial"),
-            "auth_security_summary": {
-                "users_total": restored_base["auth_security"].get("users_total"),
-                "active_users": restored_base["auth_security"].get("active_users"),
-                "verified_users": restored_base["auth_security"].get("verified_users"),
-                "hash_schemes": restored_base["auth_security"].get("hash_schemes"),
-                "sessions_total": restored_base["auth_security"].get("sessions_total"),
-                "rate_limits_count": restored_base["auth_security"].get("rate_limits_count"),
-            },
-            "content_checksums_matched": True,
-        }
+            restored_summary = {
+                "database": restored_base.get("database"),
+                "alembic_revision": restored_base.get("alembic_revision"),
+                "total_tables": schema_info.get("total_tables"),
+                "data_tables": schema_info.get("data_tables"),
+                "total_foreign_keys": schema_info.get("total_foreign_keys"),
+                "total_indexes": schema_info.get("total_indexes"),
+                "counts": restored_base.get("counts"),
+                "total_core_records": restored_base.get("total_core_records"),
+                "financial": restored_base.get("financial"),
+                "auth_security_summary": {
+                    "users_total": restored_base["auth_security"].get("users_total"),
+                    "active_users": restored_base["auth_security"].get("active_users"),
+                    "verified_users": restored_base["auth_security"].get("verified_users"),
+                    "hash_schemes": restored_base["auth_security"].get("hash_schemes"),
+                    "sessions_total": restored_base["auth_security"].get("sessions_total"),
+                    "rate_limits_count": restored_base["auth_security"].get("rate_limits_count"),
+                },
+                "content_checksums_matched": True,
+            }
     finally:
         passphrase = ""
         # Always purge temporary genuine records from bizops_restore_test (success or failure)
@@ -647,6 +702,24 @@ def verify_phase2_encrypted_restore(
     backups_after = sorted(p.name for p in backups_dir.iterdir()) if backups_dir.exists() else []
     assert cleanup_tables_remaining == 0, f"Cleanup incomplete: {cleanup_tables_remaining} tables remain in {restore_db}"
 
+    if auth_error is not None:
+        return {
+            "status": "FAILED",
+            "phase": "phase2_encrypted_restore_verification",
+            "backup_file": str(enc_path.relative_to(PROJECT_ROOT)) if enc_path.is_relative_to(PROJECT_ROOT) else str(enc_path),
+            "enc_sha256": actual_enc_sha,
+            **auth_error,
+            "recovery_options": [
+                "Retry --verify-restore-phase2 using the exact original passphrase entered during Phase 1.",
+                "If the original passphrase cannot be recalled or confirmed, preserve this encrypted archive untouched and create a new verified encrypted active backup from unchanged bizops_staging via: .\\.venv\\Scripts\\python.exe scripts/mysql_backup_restore.py --backup-active-encrypted",
+            ],
+            "cleanup": {
+                "restore_db_tables_remaining": cleanup_tables_remaining,
+                "backups_preserved_identical": backups_before == backups_after,
+                "total_backup_files": len(backups_after),
+            },
+        }
+
     return {
         "status": "PASS",
         "phase": "phase2_encrypted_restore_verification",
@@ -662,7 +735,12 @@ def verify_phase2_encrypted_restore(
         },
         "baseline_parity_ok": parity_ok,
         "baseline_diffs": diffs,
-        "database_name_only_diff": (pre.get("database") == "bizops_staging" and restored_summary.get("database") == restore_db),
+        "source_database": pre.get("database"),
+        "database_name_only_diff": (
+            pre.get("database") != restore_db
+            and restored_summary.get("database") == restore_db
+            and len(diffs) == 0
+        ),
         "unicode_checks": unicode_checks,
         "restored_summary": restored_summary,
         "cleanup": {
@@ -705,7 +783,9 @@ if __name__ == "__main__":
         if not args.baseline:
             raise SystemExit("--baseline is required with --verify-restore-phase2")
         try:
-            print(json.dumps(verify_phase2_encrypted_restore(args.verify_restore_phase2, args.baseline), indent=2, ensure_ascii=False))
+            p2_res = verify_phase2_encrypted_restore(args.verify_restore_phase2, args.baseline)
+            print(json.dumps(p2_res, indent=2, ensure_ascii=False))
+            raise SystemExit(0 if p2_res.get("status") == "PASS" else 1)
         except (KeyboardInterrupt, EOFError):
             print("\nPhase 2 verification cancelled cleanly.", file=sys.stderr)
             raise SystemExit(130)

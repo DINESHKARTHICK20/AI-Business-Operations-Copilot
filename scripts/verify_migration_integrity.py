@@ -42,12 +42,14 @@ def verify_upgrade_integrity(
     post = capture_db_baseline(engine)
     _, diffs = compare_db_baselines(pre_baseline, post, ignore_tables=())
 
-    # Strictly require that the ONLY baseline diff is alembic_revision moving from 008 -> 011
+    # Strictly require that the ONLY baseline diffs are alembic_revision (008 -> 011) and expected 009-011 schema deltas
     rev_diff = diffs.pop("alembic_revision", None)
     if rev_diff != {"before": expected_from_rev, "after": expected_to_rev}:
         raise AssertionError(
             f"Unexpected alembic_revision transition: got {rev_diff}, expected {expected_from_rev} -> {expected_to_rev}"
         )
+
+    schema_diff = diffs.pop("schema", None)
     if diffs:
         raise AssertionError(f"Unintended data/checksum/financial/auth drift detected during migration: {json.dumps(diffs)}")
 
@@ -55,6 +57,36 @@ def verify_upgrade_integrity(
     tables = sorted(insp.get_table_names())
     if "user_settings" not in tables or "alembic_version" not in tables:
         raise AssertionError(f"Missing required tables post-migration: {tables}")
+    if len(tables) != 17:
+        raise AssertionError(f"Expected 17 total tables (16 data + alembic_version), got {len(tables)}: {tables}")
+
+    pre_schema = pre_baseline.get("schema") or {}
+    post_schema = post.get("schema") or {}
+    if pre_schema and post_schema:
+        expected_post_tables = sorted(set(pre_schema.get("all_tables") or []) | {"user_settings"})
+        if post_schema.get("all_tables") != expected_post_tables:
+            raise AssertionError(
+                f"Unexpected table list post-migration: got {post_schema.get('all_tables')}, expected {expected_post_tables}"
+            )
+        if post_schema.get("total_foreign_keys") != int(pre_schema.get("total_foreign_keys") or 0) + 1:
+            raise AssertionError(
+                f"Expected FK count to increase by exactly 1: pre={pre_schema.get('total_foreign_keys')}, post={post_schema.get('total_foreign_keys')}"
+            )
+        # Ensure pre-existing tables only gained expected column/index additions and nothing was altered or dropped
+        changed_col_tables = set((schema_diff or {}).get("columns", {}).get("changed_tables", []))
+        if changed_col_tables and not changed_col_tables.issubset({"invoices", "user_settings"}):
+            raise AssertionError(f"Unexpected column modifications on tables: {sorted(changed_col_tables)}")
+        changed_fk_tables = set((schema_diff or {}).get("foreign_keys", {}).get("changed_tables", []))
+        if changed_fk_tables and not changed_fk_tables.issubset({"user_settings"}):
+            raise AssertionError(f"Unexpected FK modifications on pre-existing tables: {sorted(changed_fk_tables)}")
+        expected_idx_tbls = {"invoices", "invoice_items", "customers", "products", "notifications", "user_settings"}
+        changed_idx_tables = set((schema_diff or {}).get("indexes", {}).get("changed_tables", []))
+        if changed_idx_tables and not changed_idx_tables.issubset(expected_idx_tbls):
+            raise AssertionError(f"Unexpected index modifications on tables: {sorted(changed_idx_tables)}")
+
+    total_fks = sum(len(insp.get_foreign_keys(t)) for t in tables)
+    if total_fks != 15:
+        raise AssertionError(f"Expected 15 total foreign keys post-migration, got {total_fks}")
 
     # Validate 009: invoices.idempotency_payload_hash
     inv_cols = {c["name"]: c for c in insp.get_columns("invoices")}
@@ -63,14 +95,30 @@ def verify_upgrade_integrity(
     col_009 = inv_cols["idempotency_payload_hash"]
     if not col_009.get("nullable", False):
         raise AssertionError("invoices.idempotency_payload_hash must remain nullable for legacy rows")
+    if "64" not in str(col_009.get("type")):
+        raise AssertionError(f"Unexpected idempotency_payload_hash type: {col_009.get('type')}")
 
-    # Validate 010: user_settings schema & FK
+    # Validate 010: user_settings schema, unique constraint & FK
     us_cols = {c["name"] for c in insp.get_columns("user_settings")}
-    if not {"id", "user_id", "theme", "accent_color", "default_page_size"}.issubset(us_cols):
+    required_us_cols = {
+        "id", "user_id", "website", "country", "phone", "job_title",
+        "theme", "accent_color", "compact_mode", "notify_inventory_alerts",
+        "notify_invoice_events", "notify_ai_insights", "ai_proactive_insights",
+        "ai_action_suggestions", "default_page_size", "updated_at",
+    }
+    if not required_us_cols.issubset(us_cols):
         raise AssertionError(f"Incomplete user_settings schema: {sorted(us_cols)}")
     us_fks = insp.get_foreign_keys("user_settings")
-    if not any(fk.get("referred_table") == "users" and fk.get("constrained_columns") == ["user_id"] for fk in us_fks):
-        raise AssertionError(f"Missing user_settings FK to users(id): {us_fks}")
+    if not any(
+        fk.get("referred_table") == "users"
+        and fk.get("constrained_columns") == ["user_id"]
+        and (fk.get("options") or {}).get("ondelete", "").upper() == "CASCADE"
+        for fk in us_fks
+    ):
+        raise AssertionError(f"Missing user_settings CASCADE FK to users(id): {us_fks}")
+    us_uqs = insp.get_unique_constraints("user_settings")
+    if not any(uq.get("column_names") == ["user_id"] for uq in us_uqs):
+        raise AssertionError(f"Missing unique constraint on user_settings(user_id): {us_uqs}")
 
     # Validate 011: all 5 performance indexes with exact column order
     verified_indexes: Dict[str, list[str]] = {}
@@ -93,6 +141,12 @@ def verify_upgrade_integrity(
         "data_parity_preserved": True,
         "alembic_transition": f"{expected_from_rev} -> {expected_to_rev}",
         "total_tables_post_upgrade": len(tables),
+        "data_tables_post_upgrade": len([t for t in tables if t != "alembic_version"]),
+        "total_foreign_keys": total_fks,
+        "invoices_idempotency_payload_hash_type": str(col_009.get("type")),
+        "invoices_idempotency_payload_hash_nullable": bool(col_009.get("nullable", False)),
+        "user_settings_unique_ok": True,
+        "user_settings_cascade_fk_ok": True,
         "user_settings_rows": us_rows,
         "legacy_non_null_hashes": non_null_hashes,
         "verified_indexes": verified_indexes,
