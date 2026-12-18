@@ -61,6 +61,21 @@ jobs:
         python scripts/test_batch2_regressions.py
         python scripts/test_batch3_regressions.py
         python scripts/test_tenant_isolation.py --sqlite-isolated
+        export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+        export RATE_LIMIT_SALT="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+        node scripts/dev.mjs > "$RUNNER_TEMP/dev-server.log" 2>&1 &
+        dev_server_pid=$!
+        trap 'kill "$dev_server_pid" 2>/dev/null || true; wait "$dev_server_pid" 2>/dev/null || true' EXIT
+        for _ in {1..90}; do
+          if curl --fail --silent http://127.0.0.1:5173/health > /dev/null; then
+            break
+          fi
+          sleep 1
+        done
+        if ! curl --fail --silent http://127.0.0.1:5173/health > /dev/null; then
+          cat "$RUNNER_TEMP/dev-server.log"
+          exit 1
+        fi
         python scripts/test_sec14_secret_hardening.py --sqlite-isolated
 
     - name: Install Playwright browsers
