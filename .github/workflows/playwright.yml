@@ -41,7 +41,7 @@ jobs:
       run: |
         npx tsc --noEmit
         npx tsc --noEmit -p tests/tsconfig.json
-        python -m py_compile main.py backend/ai_backend.py backend/database.py backend/models.py backend/security_config.py
+        python -m py_compile main.py backend/ai_backend.py backend/database.py backend/models.py backend/security_config.py scripts/run_sec14_with_services.py
 
     - name: Build production frontend bundle
       run: npm run build
