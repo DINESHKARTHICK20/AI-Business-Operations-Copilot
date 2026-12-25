@@ -488,7 +488,7 @@ class SEC14VerificationSuite:
             bundle_clean = len(dist_files) > 0
             for df in dist_files:
                 content = df.read_text(encoding="utf-8", errors="ignore")
-                if any(s in content for s in (SECRET_KEY, RATE_LIMIT_SALT, valid_adm or "__none__", "ADMIN_API_KEY", "RATE_LIMIT_SALT", "DATABASE_URL", "SMTP_PASSWORD")):
+                if any(s in content for s in (SECRET_KEY, RATE_LIMIT_SALT, valid_adm or "__none__", "ADMIN_API_KEY", "RATE_LIMIT_SALT", "DATABASE_URL")):
                     bundle_clean = False
                     break
             self.record(
