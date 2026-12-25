@@ -61,7 +61,9 @@ jobs:
         python scripts/test_batch2_regressions.py
         python scripts/test_batch3_regressions.py
         python scripts/test_tenant_isolation.py --sqlite-isolated
-        python scripts/test_sec14_secret_hardening.py --sqlite-isolated
+
+    - name: Run isolated SEC-14 secret hardening suite with local services
+      run: python scripts/run_sec14_with_services.py
 
     - name: Install Playwright browsers
       run: npx playwright install --with-deps
