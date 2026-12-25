@@ -32,3 +32,9 @@ In a second terminal, run:
 npm run dev
 ```
 Open `http://localhost:5173` in your browser. All API requests are proxied directly to the backend.
+
+## Authentication & Notifications
+
+- Authentication uses email + password with `bcrypt` hashing, HTTP-only session cookies, and CSRF protection.
+- Outgoing email functionality (Resend integration, SMTP delivery, email OTP verification, email-based password reset, and email notifications) is **not supported**.
+- Password resets require an administrator, and operational alerts are delivered solely as in-app notifications.

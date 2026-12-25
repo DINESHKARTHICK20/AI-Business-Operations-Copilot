@@ -462,12 +462,6 @@ def init_db():
     if "is_verified" not in user_cols and len(user_cols) > 0:
         cursor.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 1")
 
-    # Drop obsolete pending_registrations table (OTP verification removed)
-    try:
-        cursor.execute("DROP TABLE IF EXISTS pending_registrations")
-    except Exception:
-        pass
-
     # User Sessions Table
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS user_sessions (
@@ -2229,9 +2223,10 @@ def get_rate_limit_status(
 @app.post("/api/auth/signup/")
 def register_user(req: UserRegisterRequest, request: Request, response: Response):
     """
-    Registers a new user account directly into SQLite without email OTP verification.
-    Validates name, email, and password (>= 6 chars).
-    Ensures email uniqueness, securely hashes the password with bcrypt,
+    Registers a new user account directly in the configured database
+    (email verification and outgoing email are not supported).
+    Validates name, email, and strong password policy,
+    ensures email uniqueness, securely hashes the password with bcrypt,
     and initializes a clean private business workspace.
     """
     client_ip = get_client_ip(request)

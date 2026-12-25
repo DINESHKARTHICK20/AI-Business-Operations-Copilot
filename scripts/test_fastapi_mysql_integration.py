@@ -471,7 +471,7 @@ class FastAPIMySQLIntegrationSuite:
         )
 
         # ---------------------------------------------------------
-        # TEST-13: Registration without OTP & Strong Password (>= 12)
+        # TEST-13: Direct Registration & Strong Password (>= 12)
         # ---------------------------------------------------------
         reg_client = TestClient(app)
         reg_csrf = reg_client.get("/api/auth/csrf").json().get("csrf_token")
@@ -519,7 +519,7 @@ class FastAPIMySQLIntegrationSuite:
 
         self.record_test(
             "TEST-13",
-            "Registration Without OTP, Strong Password (>=12) & Zero Dummy Data",
+            "Direct Registration, Strong Password (>=12) & Zero Dummy Data",
             reg_ok and zero_dummy_ok,
             {
                 "registration_status": reg_res.status_code,

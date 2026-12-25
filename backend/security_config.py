@@ -191,7 +191,7 @@ def sanitize_sensitive_text(text: Optional[str]) -> str:
     sanitized = re.sub(r":([^:@/\s]{3,})@([A-Za-z0-9.\-_]+)", r":***@\2", sanitized)
     sanitized = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED]", sanitized)
 
-    for env_var in ("SECRET_KEY", "SECRET_KEY_PREVIOUS", "RATE_LIMIT_SALT", "ADMIN_API_KEY", "SMTP_PASSWORD"):
+    for env_var in ("SECRET_KEY", "SECRET_KEY_PREVIOUS", "RATE_LIMIT_SALT", "ADMIN_API_KEY"):
         val = os.environ.get(env_var, "").strip()
         if val and len(val) >= 8 and val in sanitized:
             sanitized = sanitized.replace(val, "[REDACTED]")
