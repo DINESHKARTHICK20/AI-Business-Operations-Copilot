@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -81,19 +82,32 @@ def _stop_process_tree(proc: Optional[subprocess.Popen], label: str) -> None:
             )
             proc.wait(timeout=5)
         else:
-            os.killpg(proc.pid, signal.SIGTERM)
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5)
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+            except ProcessLookupError:
+                pass
     except Exception as exc:
         print(f"[CI-SEC14] Warning stopping {label}: {exc}", file=sys.stderr)
 
 
 def _build_isolated_env(db_path: Path) -> tuple[Dict[str, str], List[str]]:
     env = os.environ.copy()
-    for forbidden_key in ("DATABASE_URL", "MYSQL_URL", "MYSQL_DATABASE_URL", "ADMIN_API_KEY"):
+    for forbidden_key in (
+        "DATABASE_URL",
+        "MYSQL_URL",
+        "MYSQL_DATABASE_URL",
+        "TEST_DATABASE_URL",
+        "ADMIN_API_KEY",
+        "SECRET_KEY_PREVIOUS",
+        "RATE_LIMIT_FAIL_OPEN",
+        "SESSION_COOKIE_SECURE",
+    ):
         env.pop(forbidden_key, None)
 
     secret_key = secrets.token_urlsafe(48)
@@ -131,9 +145,6 @@ def _wait_for_backend(
             if status == 200 and data.get("status") == "healthy" and data.get("database") == "connected":
                 return
             last_err = f"status={status}, body_status={data.get('status')}"
-        except RuntimeError:
-            _dump_log("BACKEND", backend_log, runtime_secrets)
-            raise
         except Exception as exc:
             last_err = _sanitize_text(str(exc), runtime_secrets)
         time.sleep(0.5)
@@ -199,11 +210,15 @@ def run_sec14_with_services(
         )
 
     vite_bin = ROOT_DIR / "node_modules" / "vite" / "bin" / "vite.js"
-    if frontend_cmd is None and not vite_bin.exists():
-        raise RuntimeError(f"Vite binary not found at {vite_bin}. Run npm ci first.")
+    node_bin = shutil.which("node")
+    if frontend_cmd is None:
+        if not node_bin:
+            raise RuntimeError("Node.js executable ('node') not found on PATH.")
+        if not vite_bin.exists():
+            raise RuntimeError(f"Vite binary not found at {vite_bin}. Run npm ci first.")
 
     b_cmd = backend_cmd or [sys.executable, "-u", "main.py"]
-    f_cmd = frontend_cmd or ["node", str(vite_bin), "--host", "127.0.0.1", "--port", str(FRONTEND_PORT), "--strictPort"]
+    f_cmd = frontend_cmd or [node_bin, str(vite_bin), "--host", "127.0.0.1", "--port", str(FRONTEND_PORT), "--strictPort"]
 
     popen_kwargs: Dict[str, object] = {"cwd": str(ROOT_DIR)}
     if os.name == "nt":
@@ -211,59 +226,83 @@ def run_sec14_with_services(
     else:
         popen_kwargs["start_new_session"] = True
 
-    with tempfile.TemporaryDirectory(prefix="bizops_sec14_ci_") as tmpdir:
-        tmp_path = Path(tmpdir)
-        db_path = tmp_path / "sec14_dev_ci.db"
-        backend_log = tmp_path / "backend_startup.log"
-        frontend_log = tmp_path / "frontend_startup.log"
-        env, runtime_secrets = _build_isolated_env(db_path)
+    def _raise_on_signal(signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt(f"Interrupted by signal {signum}")
 
-        backend_proc: Optional[subprocess.Popen] = None
-        frontend_proc: Optional[subprocess.Popen] = None
-        try:
-            with backend_log.open("w", encoding="utf-8") as bf, frontend_log.open("w", encoding="utf-8") as ff:
-                print(f"[CI-SEC14] Starting isolated backend on 127.0.0.1:{BACKEND_PORT} (SQLite temp DB)...")
-                backend_proc = subprocess.Popen(b_cmd, env=env, stdout=bf, stderr=subprocess.STDOUT, **popen_kwargs)
-                _wait_for_backend(backend_proc, backend_log, runtime_secrets, timeout_s=timeout_s)
-                print(f"[CI-SEC14] Backend healthy on http://127.0.0.1:{BACKEND_PORT}/health")
+    prev_handlers: Dict[int, object] = {}
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _raise_on_signal)
+            except (ValueError, OSError):
+                pass
 
-                print(f"[CI-SEC14] Starting Vite frontend on 127.0.0.1:{FRONTEND_PORT}...")
-                frontend_proc = subprocess.Popen(f_cmd, env=env, stdout=ff, stderr=subprocess.STDOUT, **popen_kwargs)
-                _wait_for_frontend(
-                    frontend_proc,
-                    backend_proc,
-                    frontend_log,
-                    backend_log,
-                    runtime_secrets,
-                    timeout_s=timeout_s,
-                )
-                print(f"[CI-SEC14] Frontend & proxied /health ready on http://127.0.0.1:{FRONTEND_PORT}/")
+    runtime_secrets: List[str] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="bizops_sec14_ci_") as tmpdir:
+            tmp_path = Path(tmpdir)
+            db_path = tmp_path / "sec14_dev_ci.db"
+            backend_log = tmp_path / "backend_startup.log"
+            frontend_log = tmp_path / "frontend_startup.log"
+            env, runtime_secrets = _build_isolated_env(db_path)
 
-                print("[CI-SEC14] Running scripts/test_sec14_secret_hardening.py --sqlite-isolated...")
-                test_proc = subprocess.run(
-                    [sys.executable, "scripts/test_sec14_secret_hardening.py", "--sqlite-isolated"],
-                    cwd=str(ROOT_DIR),
-                    env=env,
-                    check=False,
-                )
-                if test_proc.returncode != 0:
-                    _dump_log("BACKEND", backend_log, runtime_secrets)
-                    _dump_log("FRONTEND", frontend_log, runtime_secrets)
-                return test_proc.returncode
-        finally:
-            _stop_process_tree(frontend_proc, "frontend")
-            _stop_process_tree(backend_proc, "backend")
-            wait_deadline = time.monotonic() + 5.0
-            while time.monotonic() < wait_deadline and (
-                _is_port_open("127.0.0.1", FRONTEND_PORT) or _is_port_open("127.0.0.1", BACKEND_PORT)
-            ):
-                time.sleep(0.2)
-            print("[CI-SEC14] Cleanly stopped background services.")
+            backend_proc: Optional[subprocess.Popen] = None
+            frontend_proc: Optional[subprocess.Popen] = None
+            try:
+                with backend_log.open("w", encoding="utf-8") as bf, frontend_log.open("w", encoding="utf-8") as ff:
+                    print(f"[CI-SEC14] Starting isolated backend on 127.0.0.1:{BACKEND_PORT} (SQLite temp DB)...")
+                    backend_proc = subprocess.Popen(b_cmd, env=env, stdout=bf, stderr=subprocess.STDOUT, **popen_kwargs)
+                    _wait_for_backend(backend_proc, backend_log, runtime_secrets, timeout_s=timeout_s)
+                    print(f"[CI-SEC14] Backend healthy on http://127.0.0.1:{BACKEND_PORT}/health")
+
+                    print(f"[CI-SEC14] Starting Vite frontend on 127.0.0.1:{FRONTEND_PORT}...")
+                    frontend_proc = subprocess.Popen(f_cmd, env=env, stdout=ff, stderr=subprocess.STDOUT, **popen_kwargs)
+                    _wait_for_frontend(
+                        frontend_proc,
+                        backend_proc,
+                        frontend_log,
+                        backend_log,
+                        runtime_secrets,
+                        timeout_s=timeout_s,
+                    )
+                    print(f"[CI-SEC14] Frontend & proxied /health ready on http://127.0.0.1:{FRONTEND_PORT}/")
+
+                    print("[CI-SEC14] Running scripts/test_sec14_secret_hardening.py --sqlite-isolated...")
+                    test_proc = subprocess.run(
+                        [sys.executable, "scripts/test_sec14_secret_hardening.py", "--sqlite-isolated"],
+                        cwd=str(ROOT_DIR),
+                        env=env,
+                        check=False,
+                    )
+                    if test_proc.returncode != 0:
+                        _dump_log("BACKEND", backend_log, runtime_secrets)
+                        _dump_log("FRONTEND", frontend_log, runtime_secrets)
+                    return test_proc.returncode
+            finally:
+                _stop_process_tree(frontend_proc, "frontend")
+                _stop_process_tree(backend_proc, "backend")
+                wait_deadline = time.monotonic() + 5.0
+                while time.monotonic() < wait_deadline and (
+                    _is_port_open("127.0.0.1", FRONTEND_PORT) or _is_port_open("127.0.0.1", BACKEND_PORT)
+                ):
+                    time.sleep(0.2)
+                print("[CI-SEC14] Cleanly stopped background services.")
+    except KeyboardInterrupt as exc:
+        print(f"[CI-SEC14] Interrupted: {_sanitize_text(str(exc), runtime_secrets)}", file=sys.stderr)
+        return 130
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":
     try:
         sys.exit(run_sec14_with_services())
     except Exception as exc:
-        print(f"[CI-SEC14] ERROR: {exc}", file=sys.stderr)
+        print(f"[CI-SEC14] ERROR: {_sanitize_text(str(exc), [])}", file=sys.stderr)
         sys.exit(1)
